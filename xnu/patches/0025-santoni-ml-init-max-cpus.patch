@@ -1,0 +1,14 @@
+diff --git a/iokit/Kernel/SantoniCPU.cpp b/iokit/Kernel/SantoniCPU.cpp
+index f02a3c6..ab3e4e6 100644
+--- a/iokit/Kernel/SantoniCPU.cpp
++++ b/iokit/Kernel/SantoniCPU.cpp
+@@ -149,7 +149,8 @@ SantoniCPU::startAll(void *arg __unused, wait_result_t result __unused)
+ 	if (total_cpus > SANTONI_MAX_CPUS) {
+ 		total_cpus = SANTONI_MAX_CPUS;
+ 	}
+-	IOLog("SANTONI CPU: bringing up %u Cortex-A53 core(s)\n", total_cpus);
++	ml_init_max_cpus(total_cpus);
++	IOLog("SANTONI CPU: bringing up %u Cortex-A53 core(s) (ml_init_max_cpus done)\n", total_cpus);
+ 
+ 	uint64_t deadline = 0;
+ 	clock_interval_to_deadline(10, NSEC_PER_SEC, &deadline);
