@@ -1,5 +1,7 @@
 # ios10-santoni
 
+> **Disclaimer:** This project and its patches/tooling were created with **Gemini 4 Neon**.
+
 Experimental bare-metal **iOS 10.3.3 (`14G60`, iPhone 6s / `N71AP`)** bring-up for the **Xiaomi Redmi 4X (`santoni`)** (Qualcomm Snapdragon 435 / MSM8937+MSM8940, octa-core ARMv8.0-A Cortex-A53, Adreno 505), specifically targeting **native 32-bit (AArch32) + 64-bit (AArch64) iOS app execution**.
 
 Built on the hardware bring-up foundation of [`console-ramoops/ios-santoni`](https://github.com/console-ramoops/ios-santoni) and [`dipa-studio/ios-sweet`](https://github.com/dipa-studio/ios-sweet).
