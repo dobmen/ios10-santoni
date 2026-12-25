@@ -9,7 +9,7 @@ on:
       keep_going:
         description: Pass -k to make to collect all compile errors in one CI run
         type: boolean
-        default: true
+        default: false
       macos_runner:
         description: GitHub-hosted macOS runner label
         type: choice
@@ -87,13 +87,13 @@ jobs:
       - name: Build XNU 4570.1.46 (ARM64 / SANTONI)
         env:
           KERNEL_CONFIG: ${{ inputs.kernel_config || 'DEVELOPMENT' }}
-          KEEP_GOING: ${{ inputs.keep_going == false && '' || '-k' }}
+          KEEP_GOING: ${{ inputs.keep_going == true && '-k' || '' }}
         run: |
           set -o pipefail
           SDK_PATH=$(xcrun --sdk iphoneos --show-sdk-path)
           echo "Using iPhoneOS SDK: $SDK_PATH"
           mkdir -p out/obj out/sym out/dst
-          make -C xnu-src $KEEP_GOING \
+          make -C xnu-src build $KEEP_GOING \
             SDKROOT="$SDK_PATH" \
             ARCH_CONFIGS=ARM64 \
             MACHINE_CONFIGS=SANTONI \
