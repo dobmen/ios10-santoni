@@ -1,0 +1,14 @@
+diff --git a/tools/Makefile b/tools/Makefile
+index c72cf78..c172718 100644
+--- a/tools/Makefile
++++ b/tools/Makefile
+@@ -6,7 +6,9 @@ export MakeInc_dir=${SRCROOT}/makedefs/MakeInc.dir
+ include $(MakeInc_cmd)
+ include $(MakeInc_def)
+ 
++ifeq ($(BUILD_DSYM),1)
+ CONFIG_SUBDIRS = lldbmacros
++endif
+ 
+ include $(MakeInc_rule)
+ include $(MakeInc_dir)
