@@ -1,0 +1,14 @@
+diff --git a/makedefs/MakeInc.def b/makedefs/MakeInc.def
+index a728382..b2440ff 100644
+--- a/makedefs/MakeInc.def
++++ b/makedefs/MakeInc.def
+@@ -443,7 +443,8 @@ LDFLAGS_KERNEL_PROFILEX86_64H = $(LDFLAGS_KERNEL_RELEASEX86_64H)
+ # Compact 39-bit ARM64 kernel VA layout for 4 KiB page granule (SANTONI Cortex-A53)
+ ARM64_LINK_ADDR = 0xfffffff007004000
+ LDFLAGS_KERNEL_RELEASEARM64 = \
+-	-Wl,-pie \
++	-static \
++	-Wl,-static \
+ 	-Wl,-segaddr,__TEXT,$(ARM64_LINK_ADDR) \
+ 	-Wl,-segalign,0x1000 \
+ 	-Wl,-no_zero_fill_sections \
