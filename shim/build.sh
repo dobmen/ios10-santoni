@@ -36,10 +36,12 @@ $OBJCOPY -O binary out/shim.elf out/Image
 size=$((16#$($NM out/shim.elf | awk '$3=="_end"{print $1}')))
 truncate -s "$size" out/Image
 
-# Build static Mach-O PID 1 init test program
-echo "Building static Mach-O PID 1 init (santoni-init.S)..."
+# Build static Mach-O PID 1 init test programs (64-bit arm64 + 32-bit armv7s)
+echo "Building static Mach-O PID 1 init (santoni-init.S & santoni-init32.S)..."
 $CC -target arm64-apple-ios10.3 -c ../tools/santoni-init.S -o out/santoni-init.o
 python3 ../tools/mkinit.py out/santoni-init.o out/init.macho
+$CC -target armv7s-apple-ios10.3 -c ../tools/santoni-init32.S -o out/santoni-init32.o
+python3 ../tools/mkinit32.py out/santoni-init32.o out/init32.macho
 
 # Ramdisk: an xnu payload (tools/mkpayload.py) if given as $1, else an empty
 # newc cpio -> diagnostics.

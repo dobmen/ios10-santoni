@@ -1,0 +1,637 @@
+diff --git a/iokit/Kernel/SantoniCPU.cpp b/iokit/Kernel/SantoniCPU.cpp
+new file mode 100644
+index 0000000..96461f7
+--- /dev/null
++++ b/iokit/Kernel/SantoniCPU.cpp
+@@ -0,0 +1,266 @@
++/*
++ * Cortex-A53 CPU & PSCI SMP bring-up driver for Xiaomi Redmi 4X (santoni).
++ * Registers boot and secondary CPUs via XNU 4570's IOCPU interface, routes
++ * SGI1 IPIs through Qualcomm QGIC2 (GICD_SGIR) using per-CPU discovered
++ * GICv2 target masks, and starts secondary cores via SMCCC 1.0 PSCI CPU_ON.
++ */
++#include <pexpert/arm64/board_config.h>
++
++#if defined(ARM64_BOARD_CONFIG_SANTONI)
++extern "C" {
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++#include <pexpert/arm/protos.h>
++#include <kern/clock.h>
++#include <kern/cpu_number.h>
++#include <kern/thread.h>
++#include <mach/mach_time.h>
++
++extern kern_return_t processor_start(processor_t processor);
++extern void santoni_secondary_entry(void);
++extern boolean_t santoni_cpu_signal_is_enabled(unsigned int cpu);
++}
++
++#include <IOKit/IOCPU.h>
++#include <IOKit/IOLib.h>
++#include <libkern/c++/OSData.h>
++#include <libkern/c++/OSNumber.h>
++
++#define SANTONI_MAX_CPUS 8u
++
++class SantoniCPU;
++static SantoniCPU *santoni_cpus[SANTONI_MAX_CPUS];
++static uint32_t santoni_cpus_registered;
++
++static bool
++santoni_prop_u32(IOService *provider, const char *key, uint32_t *out)
++{
++	OSObject *obj = provider->getProperty(key);
++	if (obj == NULL) {
++		return false;
++	}
++	OSNumber *num = OSDynamicCast(OSNumber, obj);
++	if (num != NULL) {
++		*out = num->unsigned32BitValue();
++		return true;
++	}
++	OSData *data = OSDynamicCast(OSData, obj);
++	if (data != NULL && data->getLength() >= sizeof(uint32_t)) {
++		*out = *(const uint32_t *)data->getBytesNoCopy();
++		return true;
++	}
++	return false;
++}
++
++/* SMCCC 1.0 PSCI_CPU_ON (64-bit, 0xC4000003). */
++static int32_t
++santoni_psci_cpu_on(uint64_t target_mpidr, uint64_t entry_pa, uint64_t context_id)
++{
++	register uint64_t x0 __asm__("x0") = 0xC4000003ULL;
++	register uint64_t x1 __asm__("x1") = target_mpidr;
++	register uint64_t x2 __asm__("x2") = entry_pa;
++	register uint64_t x3 __asm__("x3") = context_id;
++	__asm__ volatile("smc #0" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3) : :
++	    "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13",
++	    "x14", "x15", "x16", "x17", "cc", "memory");
++	return (int32_t)x0;
++}
++
++class SantoniCPU : public IOCPU {
++	OSDeclareDefaultStructors(SantoniCPU);
++	const OSSymbol *cpuName;
++	uint32_t physId;
++	uint32_t initialized;
++
++public:
++	static void startAll(void *arg, wait_result_t result);
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	void free(void) APPLE_KEXT_OVERRIDE;
++	void initCPU(bool boot) APPLE_KEXT_OVERRIDE;
++	void quiesceCPU(void) APPLE_KEXT_OVERRIDE;
++	kern_return_t startCPU(vm_offset_t start_paddr, vm_offset_t arg_paddr) APPLE_KEXT_OVERRIDE;
++	void haltCPU(void) APPLE_KEXT_OVERRIDE;
++	void signalCPU(IOCPU *target) APPLE_KEXT_OVERRIDE;
++	const OSSymbol *getCPUName(void) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(SantoniCPU, IOCPU);
++
++bool
++SantoniCPU::start(IOService *provider)
++{
++	uint32_t log_id = 0, phys_id = 0, cluster_id = 0;
++
++	if (!santoni_prop_u32(provider, "cpu-id", &log_id) ||
++	    !santoni_prop_u32(provider, "reg", &phys_id)) {
++		return false;
++	}
++	(void)santoni_prop_u32(provider, "cluster-id", &cluster_id);
++
++	unsigned int total_cpus = ml_get_cpu_count();
++	if (log_id >= total_cpus || log_id >= SANTONI_MAX_CPUS ||
++	    log_id > (uint32_t)ml_get_max_cpu_number()) {
++		return false;
++	}
++	if (!IOCPU::start(provider)) {
++		return false;
++	}
++
++	cpuName = OSSymbol::withCStringNoCopy("Cortex-A53");
++	if (cpuName == NULL) {
++		return false;
++	}
++	physId = phys_id;
++	initialized = 0;
++	setCPUNumber(log_id);
++
++	ml_processor_info_t info;
++	bzero(&info, sizeof(info));
++	info.cpu_id = reinterpret_cast<cpu_id_t>(this);
++	info.phys_id = phys_id;
++	info.log_id = log_id;
++	info.cluster_id = cluster_id;
++	info.cluster_type = CLUSTER_TYPE_SMP;
++
++	kern_return_t kr = ml_processor_register(&info, &machProcessor, &ipi_handler);
++	if (kr != KERN_SUCCESS) {
++		panic("SANTONI CPU: ml_processor_register cpu=%u failed: %d", log_id, kr);
++	}
++
++	registerService();
++	__atomic_store_n(&santoni_cpus[log_id], this, __ATOMIC_RELEASE);
++	__atomic_add_fetch(&santoni_cpus_registered, 1u, __ATOMIC_ACQ_REL);
++
++	if (log_id == (uint32_t)ml_get_boot_cpu_number()) {
++		thread_t thread = THREAD_NULL;
++		kr = kernel_thread_start(&SantoniCPU::startAll, NULL, &thread);
++		if (kr != KERN_SUCCESS) {
++			panic("SANTONI CPU: kernel_thread_start failed: %d", kr);
++		}
++		thread_deallocate(thread);
++	}
++	return true;
++}
++
++void
++SantoniCPU::startAll(void *arg __unused, wait_result_t result __unused)
++{
++	unsigned int total_cpus = ml_get_cpu_count();
++	if (total_cpus > SANTONI_MAX_CPUS) {
++		total_cpus = SANTONI_MAX_CPUS;
++	}
++	IOLog("SANTONI CPU: bringing up %u Cortex-A53 core(s)\n", total_cpus);
++
++	uint64_t deadline = 0;
++	clock_interval_to_deadline(10, NSEC_PER_SEC, &deadline);
++	while (__atomic_load_n(&santoni_cpus_registered, __ATOMIC_ACQUIRE) < total_cpus) {
++		if (mach_absolute_time() > deadline) {
++			panic("SANTONI CPU: timeout waiting for %u CPUs to register (got %u)",
++			    total_cpus, __atomic_load_n(&santoni_cpus_registered, __ATOMIC_ACQUIRE));
++		}
++		IOSleep(1);
++	}
++
++	for (unsigned int i = 0; i < total_cpus; i++) {
++		SantoniCPU *cpu = __atomic_load_n(&santoni_cpus[i], __ATOMIC_ACQUIRE);
++		if (cpu == NULL) {
++			continue;
++		}
++		kern_return_t kr = processor_start(cpu->machProcessor);
++		if (kr != KERN_SUCCESS) {
++			panic("SANTONI CPU: cpu=%u processor_start failed: %d", i, kr);
++		}
++		clock_interval_to_deadline(5, NSEC_PER_SEC, &deadline);
++		while (__atomic_load_n(&cpu->initialized, __ATOMIC_ACQUIRE) == 0 ||
++		    !santoni_cpu_signal_is_enabled(i)) {
++			if (mach_absolute_time() > deadline) {
++				IOLog("SANTONI CPU: cpu=%u mpidr=0x%x startup timeout\n", i, cpu->physId);
++				if (i == (unsigned int)ml_get_boot_cpu_number()) {
++					panic("SANTONI CPU: boot CPU SGI1 self-test timed out");
++				}
++				break;
++			}
++			IOSleep(1);
++		}
++		if (__atomic_load_n(&cpu->initialized, __ATOMIC_ACQUIRE) &&
++		    santoni_cpu_signal_is_enabled(i)) {
++			IOLog("SANTONI CPU: cpu=%u mpidr=0x%x online (SGI1 OK)\n", i, cpu->physId);
++		}
++	}
++
++	thread_terminate(current_thread());
++}
++
++void
++SantoniCPU::free(void)
++{
++	OSSafeReleaseNULL(cpuName);
++	IOCPU::free();
++}
++
++void
++SantoniCPU::initCPU(bool boot)
++{
++	if (!boot) {
++		return;
++	}
++	signalCPU(this);
++	setCPUState(kIOCPUStateRunning);
++	kprintf("SANTONI CPU: cpu=%u initCPU mpidr=0x%x irq=%u\n",
++	    (unsigned int)getCPUNumber(), physId, (unsigned int)ml_get_interrupts_enabled());
++	__atomic_store_n(&initialized, 1u, __ATOMIC_RELEASE);
++}
++
++void
++SantoniCPU::signalCPU(IOCPU *target)
++{
++	if (gicd_base == 0 || target == NULL) {
++		return;
++	}
++	unsigned int logical = (unsigned int)target->getCPUNumber();
++	__asm__ volatile("dsb ishst" ::: "memory");
++	if (logical == (unsigned int)cpu_number()) {
++		/* GICv2 GICD_SGIR: TargetListFilter = 0b10 (requesting CPU only) */
++		*(volatile uint32_t *)(gicd_base + 0x0f00) =
++		    (2u << 24) | (SANTONI_IPI_SGI & 0x0fu);
++	} else {
++		uint32_t iface = santoni_gic_cpu_iface(logical);
++		if (iface < 8u) {
++			*(volatile uint32_t *)(gicd_base + 0x0f00) =
++			    ((1u << iface) << 16) | (SANTONI_IPI_SGI & 0x0fu);
++		}
++	}
++	__asm__ volatile("dsb sy; isb sy" ::: "memory");
++}
++
++kern_return_t
++SantoniCPU::startCPU(vm_offset_t start_paddr __unused, vm_offset_t arg_paddr __unused)
++{
++	vm_offset_t entry = ml_static_vtop((vm_offset_t)&santoni_secondary_entry);
++	IOLog("SANTONI CPU: PSCI CPU_ON cpu=%u target=0x%x entry=0x%llx\n",
++	    (unsigned int)getCPUNumber(), physId, (unsigned long long)entry);
++	__asm__ volatile("dsb sy" ::: "memory");
++	int32_t rc = santoni_psci_cpu_on(physId, entry, getCPUNumber());
++	IOLog("SANTONI CPU: PSCI CPU_ON cpu=%u rc=%d\n", (unsigned int)getCPUNumber(), rc);
++	return (rc == 0) ? KERN_SUCCESS : KERN_FAILURE;
++}
++
++void
++SantoniCPU::quiesceCPU(void)
++{
++}
++
++void
++SantoniCPU::haltCPU(void)
++{
++	for (;;) {
++		__asm__ volatile("wfe");
++	}
++}
++
++const OSSymbol *
++SantoniCPU::getCPUName(void)
++{
++	return cpuName;
++}
++#endif /* ARM64_BOARD_CONFIG_SANTONI */
+diff --git a/iokit/Kernel/SantoniPlatformExpert.cpp b/iokit/Kernel/SantoniPlatformExpert.cpp
+new file mode 100644
+index 0000000..a75d41c
+--- /dev/null
++++ b/iokit/Kernel/SantoniPlatformExpert.cpp
+@@ -0,0 +1,59 @@
++/*
++ * Minimal DeviceTree Platform Expert for Xiaomi Redmi 4X (santoni).
++ * Publishes /cpus and top-level device nubs without requiring an Apple NVRAM
++ * controller under /options.
++ */
++#include <pexpert/arm64/board_config.h>
++
++#if defined(ARM64_BOARD_CONFIG_SANTONI)
++#include <IOKit/IOPlatformExpert.h>
++#include <IOKit/IODeviceTreeSupport.h>
++#include <IOKit/IOLib.h>
++
++class SantoniPlatformExpert : public IODTPlatformExpert {
++	OSDeclareDefaultStructors(SantoniPlatformExpert);
++
++public:
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	void processTopLevel(IORegistryEntry *root) APPLE_KEXT_OVERRIDE;
++	const char *deleteList(void) APPLE_KEXT_OVERRIDE;
++	const char *excludeList(void) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(SantoniPlatformExpert, IODTPlatformExpert);
++
++bool
++SantoniPlatformExpert::start(IOService *provider)
++{
++	IOLog("SANTONI: starting DeviceTree platform expert\n");
++	if (!IODTPlatformExpert::start(provider)) {
++		return false;
++	}
++	registerService();
++	IOLog("SANTONI: platform expert registered\n");
++	return true;
++}
++
++const char *
++SantoniPlatformExpert::deleteList(void)
++{
++	return "()";
++}
++
++const char *
++SantoniPlatformExpert::excludeList(void)
++{
++	return "('chosen', 'defaults', 'cpus', 'options')";
++}
++
++void
++SantoniPlatformExpert::processTopLevel(IORegistryEntry *root)
++{
++	IORegistryEntry *cpus = root->childFromPath("cpus", gIODTPlane);
++	if (cpus != NULL) {
++		createNubs(this, IODTFindMatchingEntries(cpus, kIODTExclusive, NULL));
++		cpus->release();
++	}
++	createNubs(this, IODTFindMatchingEntries(root, kIODTExclusive, excludeList()));
++}
++#endif /* ARM64_BOARD_CONFIG_SANTONI */
+diff --git a/iokit/KernelConfigTables.cpp b/iokit/KernelConfigTables.cpp
+index de08bbf..29fea71 100644
+--- a/iokit/KernelConfigTables.cpp
++++ b/iokit/KernelConfigTables.cpp
+@@ -34,6 +34,20 @@
+ 
+ const char * gIOKernelConfigTables =
+ "("
++#if defined(ARM64_BOARD_CONFIG_SANTONI)
++"   {"
++"     'IOClass'         = SantoniPlatformExpert;"
++"     'IOProviderClass' = IOPlatformExpertDevice;"
++"     'IONameMatch'     = 'xiaomi,santoni';"
++"     'IOProbeScore'    = 10000:32;"
++"   },"
++"   {"
++"     'IOClass'         = SantoniCPU;"
++"     'IOProviderClass' = IOPlatformDevice;"
++"     'IONameMatch'     = 'arm,cortex-a53';"
++"     'IOProbeScore'    = 10000:32;"
++"   },"
++#endif
+ "   {"
+ "     'IOClass'         = IOPanicPlatform;"
+ "     'IOProviderClass' = IOPlatformExpertDevice;"
+diff --git a/iokit/conf/files.arm64 b/iokit/conf/files.arm64
+index 7269e46..1e6fe0b 100644
+--- a/iokit/conf/files.arm64
++++ b/iokit/conf/files.arm64
+@@ -2,3 +2,7 @@ iokit/Families/IONVRAM/IONVRAMController.cpp				optional iokitcpp
+ 
+ # Power Domains
+ iokit/Kernel/IOPMrootDomain.cpp    					optional iokitcpp
++
++# Xiaomi Redmi 4X (santoni) platform expert and Cortex-A53 PSCI CPU driver
++iokit/Kernel/SantoniPlatformExpert.cpp				optional iokitcpp
++iokit/Kernel/SantoniCPU.cpp					optional iokitcpp
+diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
+index ae11e35..f6385cd 100644
+--- a/osfmk/arm/arm_init.c
++++ b/osfmk/arm/arm_init.c
+@@ -475,6 +475,12 @@ arm_init_cpu(
+ 		PE_init_platform(TRUE, NULL);
+ 		commpage_update_timebase();
+ 	}
++#if defined(ARM64_BOARD_CONFIG_SANTONI)
++	{
++		extern void santoni_gic_cpu_init(void);
++		santoni_gic_cpu_init();
++	}
++#endif
+ 
+ 	fiq_context_init(TRUE);
+ 	cpu_data_ptr->rtcPop = EndOfAllTime;
+diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
+index 6e0d5ed..3cf422a 100644
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -584,12 +584,31 @@ cpu_start(int cpu)
+ 
+ 		flush_dcache((vm_offset_t)&CpuDataEntries[cpu], sizeof(cpu_data_entry_t), FALSE);
+ 		flush_dcache((vm_offset_t)cpu_data_ptr, sizeof(cpu_data_t), FALSE);
++#if defined(ARM64_BOARD_CONFIG_SANTONI)
++		flush_dcache((vm_offset_t)&ResetHandlerData, sizeof(ResetHandlerData), FALSE);
++		flush_dcache((vm_offset_t)&const_boot_args, sizeof(const_boot_args), FALSE);
++#endif
+ 		(void) PE_cpu_start(cpu_data_ptr->cpu_id, (vm_offset_t)NULL, (vm_offset_t)NULL);
+ 	}
+ 
+ 	return KERN_SUCCESS;
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_SANTONI)
++boolean_t
++santoni_cpu_signal_is_enabled(unsigned int cpu)
++{
++	if (cpu >= MAX_CPUS) {
++		return FALSE;
++	}
++	cpu_data_t *cdp = CpuDataEntries[cpu].cpu_data_vaddr;
++	if (cdp == NULL) {
++		return FALSE;
++	}
++	return (__atomic_load_n(&cdp->cpu_signal, __ATOMIC_ACQUIRE) & SIGPdisabled) == 0;
++}
++#endif
++
+ 
+ void
+ cpu_timebase_init(boolean_t from_boot)
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index c7d73e1..ba10f9a 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -1339,9 +1339,10 @@ sleh_irq(arm_saved_state_t *state)
+ 		rtclock_intr(TRUE);
+ 		*(volatile uint32_t *)(gicc_base + 0x010) = iar;
+ 	} else if (intid < 16u) {
++		__asm__ volatile("dmb ishld" ::: "memory");
+ 		sleh_interrupt_handler_prologue(state, DBG_INTR_TYPE_IPI);
+ 		*(volatile uint32_t *)(gicc_base + 0x010) = iar;
+-		__asm__ volatile("isb sy");
++		__asm__ volatile("dsb sy; isb sy" ::: "memory");
+ 		cpu_signal_handler();
+ 	} else {
+ 		sleh_interrupt_handler_prologue(state, DBG_INTR_TYPE_OTHER);
+@@ -1353,7 +1354,7 @@ sleh_irq(arm_saved_state_t *state)
+ 		}
+ 		*(volatile uint32_t *)(gicc_base + 0x010) = iar;
+ 	}
+-	__asm__ volatile("isb sy");
++	__asm__ volatile("dsb sy; isb sy" ::: "memory");
+ #else
+ 	sleh_interrupt_handler_prologue(state, DBG_INTR_TYPE_OTHER);
+ 
+diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
+index a6f75be..707f06a 100644
+--- a/osfmk/arm64/start.s
++++ b/osfmk/arm64/start.s
+@@ -147,7 +147,11 @@ LEXT(LowResetVectorBase)
+ 	adrp	x19, EXT(ResetHandlerData)@page			// Get address of the reset handler data
+ 	add		x19, x19, EXT(ResetHandlerData)@pageoff
+ 	mrs		x15, MPIDR_EL1						// Load MPIDR to get CPU number
++#if defined(ARM64_BOARD_CONFIG_SANTONI)
++	and		x0, x15, #0xFFFF					// santoni: Aff1:Aff0 distinguishes clusters 0 and 1
++#else
+ 	and		x0, x15, #0xFF						// CPU number is in MPIDR Affinity Level 0
++#endif
+ 	ldr		x1, [x19, CPU_DATA_ENTRIES]			// Load start of data entries
+ 	add		x3, x1, MAX_CPUS * 16				// end addr of data entries = start + (16 * MAX_CPUS)  
+ Lcheck_cpu_data_entry:
+@@ -265,6 +269,44 @@ LEXT(LowExceptionVectorBase)
+ .globl EXT(bootstrap_instructions)
+ LEXT(bootstrap_instructions)
+ #endif /* defined(KERNEL_INTEGRITY_KTRR)*/
++#if defined(ARM64_BOARD_CONFIG_SANTONI)
++/*
++ * PSCI CPU_ON entry point for santoni secondary Cortex-A53 cores.
++ * Supports entry at EL1 or EL2 (drops EL2 -> EL1 without touching GICv3
++ * ICC_* registers), then enters LowResetVectorBase which matches MPIDR_EL1.
++ */
++	.align 2
++	.globl EXT(santoni_secondary_entry)
++LEXT(santoni_secondary_entry)
++	msr		DAIFSet, #0xf
++	mrs		x1, CurrentEL
++	cmp		x1, #0x4
++	b.eq	Lsantoni_secondary_el1
++	cmp		x1, #0x8
++	b.ne	Lsantoni_secondary_bad_el
++	mov		x1, #(1 << 31)				// HCR_EL2.RW = 1 (EL1 is AArch64)
++	msr		HCR_EL2, x1
++	mov		x1, #3						// CNTHCTL_EL2: allow EL1 physical timer/counter
++	msr		CNTHCTL_EL2, x1
++	msr		CNTVOFF_EL2, xzr
++	mrs		x1, MPIDR_EL1
++	msr		VMPIDR_EL2, x1
++	mrs		x1, MIDR_EL1
++	msr		VPIDR_EL2, x1
++	MOV64	x1, 0x30d00800				// SCTLR_EL1 RES1, M/C/I off, little-endian
++	msr		SCTLR_EL1, x1
++	adr		x1, Lsantoni_secondary_el1
++	msr		ELR_EL2, x1
++	mov		x1, #0x3c5					// DAIF masked, AArch64 EL1h
++	msr		SPSR_EL2, x1
++	eret
++Lsantoni_secondary_bad_el:
++	b		.
++Lsantoni_secondary_el1:
++	msr		SPSel, #1
++	b		EXT(LowResetVectorBase)
++#endif /* ARM64_BOARD_CONFIG_SANTONI */
++
+ 	.align 2
+ 	.globl EXT(resume_idle_cpu)
+ LEXT(resume_idle_cpu)
+diff --git a/pexpert/arm/pe_identify_machine.c b/pexpert/arm/pe_identify_machine.c
+index 21b06d7..3209488 100644
+--- a/pexpert/arm/pe_identify_machine.c
++++ b/pexpert/arm/pe_identify_machine.c
+@@ -302,6 +302,66 @@ static struct tbd_ops    santoni_funcs = {NULL, NULL, NULL};
+ uint32_t                 santoni_vtimer_intid = SANTONI_VTIMER_INTID;
+ vm_offset_t              gicd_base = 0;
+ vm_offset_t              gicc_base = 0;
++static uint32_t          santoni_cpu_targets[8];
++
++static uint32_t
++santoni_gic_local_target(vm_offset_t gicd)
++{
++	uint32_t mask = 0;
++	for (unsigned int offset = 0; offset < 32; offset += 4) {
++		uint32_t word = *(volatile uint32_t *)(gicd + 0x800 + offset);
++		word |= word >> 16;
++		word |= word >> 8;
++		mask = word & 0xffu;
++		if (mask != 0) {
++			break;
++		}
++	}
++	return mask;
++}
++
++uint32_t
++santoni_gic_cpu_iface(unsigned int cpu)
++{
++	if (cpu >= 8) {
++		return 0xffffffffu;
++	}
++	uint32_t mask = __atomic_load_n(&santoni_cpu_targets[cpu], __ATOMIC_ACQUIRE);
++	return mask != 0 ? (uint32_t)__builtin_ctz(mask) : 0xffffffffu;
++}
++
++void
++santoni_gic_cpu_init(void)
++{
++	if (!gicd_base || !gicc_base) {
++		return;
++	}
++	uint64_t mpidr = 0;
++	__asm__ volatile("mrs %0, MPIDR_EL1" : "=r"(mpidr));
++	int cpu = ml_get_cpu_number((uint32_t)(mpidr & 0xffffu));
++	uint32_t target = santoni_gic_local_target(gicd_base);
++
++	*(volatile uint32_t *)(gicc_base + 0x000) = 0u;
++	*(volatile uint32_t *)(gicd_base + 0x180) = 0xffffffffu; /* ICENABLER0 */
++	*(volatile uint32_t *)(gicd_base + 0x380) = 0xffffffffu; /* ICACTIVER0 */
++	*(volatile uint32_t *)(gicd_base + 0x080) = 0xffffffffu; /* IGROUPR0 */
++	for (unsigned int off = 0; off < 32; off += 4) {
++		*(volatile uint32_t *)(gicd_base + 0x400 + off) = 0xa0a0a0a0u;
++	}
++	*(volatile uint32_t *)(gicc_base + 0x004) = 0xffu;       /* PMR */
++	*(volatile uint32_t *)(gicc_base + 0x008) = 0x00u;       /* BPR */
++	*(volatile uint32_t *)(gicd_base + 0x100) =
++	    (1u << (santoni_vtimer_intid & 31u)) | (1u << (SANTONI_IPI_SGI & 31u));
++	__asm__ volatile("dsb sy" ::: "memory");
++	*(volatile uint32_t *)(gicc_base + 0x000) = 0x01u;       /* CTLR */
++	__asm__ volatile("dsb sy; isb sy" ::: "memory");
++	if (cpu >= 0 && cpu < 8 && target != 0) {
++		__atomic_store_n(&santoni_cpu_targets[cpu], target, __ATOMIC_RELEASE);
++		kprintf("SANTONI GIC: cpu=%d mpidr=0x%llx target=0x%02x iface=%u\n",
++		    cpu, (unsigned long long)(mpidr & 0xffffu), target,
++		    santoni_gic_cpu_iface((unsigned int)cpu));
++	}
++}
+ #endif /* defined(ARM_BOARD_CLASS_SANTONI) */
+ 
+ 
+@@ -569,26 +629,25 @@ pe_arm_map_interrupt_controller(void)
+ 			if (gicd_base && gicc_base) {
+ 				uint32_t typer = *(volatile uint32_t *)(gicd_base + 0x004);
+ 				uint32_t it_lines = (typer & 0x1f) + 1;
+-				for (uint32_t i = 0; i < it_lines; i++) {
++				uint32_t local_tgt = santoni_gic_local_target(gicd_base);
++				uint32_t boot_target = (local_tgt ? local_tgt : 0x01u) * 0x01010101u;
++				*(volatile uint32_t *)(gicd_base + 0x000) = 0u;
++				for (uint32_t i = 1; i < it_lines; i++) {
+ 					*(volatile uint32_t *)(gicd_base + 0x080 + (i * 4)) = 0xffffffffu;
+ 				}
+ 				for (uint32_t i = 1; i < it_lines; i++) {
+ 					*(volatile uint32_t *)(gicd_base + 0x180 + (i * 4)) = 0xffffffffu;
+ 					*(volatile uint32_t *)(gicd_base + 0x280 + (i * 4)) = 0xffffffffu;
+ 				}
+-				for (uint32_t i = 0; i < it_lines * 8; i++) {
++				for (uint32_t i = 8; i < it_lines * 8; i++) {
+ 					*(volatile uint32_t *)(gicd_base + 0x400 + (i * 4)) = 0xa0a0a0a0u;
+ 				}
+ 				for (uint32_t i = 8; i < it_lines * 8; i++) {
+-					*(volatile uint32_t *)(gicd_base + 0x800 + (i * 4)) = 0x01010101u;
++					*(volatile uint32_t *)(gicd_base + 0x800 + (i * 4)) = boot_target;
+ 				}
+-				*(volatile uint32_t *)(gicd_base + 0x100 + (santoni_vtimer_intid / 32) * 4) =
+-				    (1u << (santoni_vtimer_intid % 32));
+-				*(volatile uint32_t *)(gicc_base + 0x004) = 0xffu;
+-				*(volatile uint32_t *)(gicc_base + 0x008) = 0x00u;
+-				*(volatile uint32_t *)(gicc_base + 0x000) = 0x01u;
+ 				*(volatile uint32_t *)(gicd_base + 0x000) = 0x01u;
+-				__asm__ volatile("isb sy");
++				__asm__ volatile("dsb sy" ::: "memory");
++				santoni_gic_cpu_init();
+ 				return 1;
+ 			}
+ 		}
+diff --git a/pexpert/pexpert/arm/protos.h b/pexpert/pexpert/arm/protos.h
+index 927e8bf..796151d 100644
+--- a/pexpert/pexpert/arm/protos.h
++++ b/pexpert/pexpert/arm/protos.h
+@@ -34,6 +34,13 @@ void switch_to_old_console(int);
+ 
+ __BEGIN_DECLS
+ int pe_shmcon_set_child(uint64_t paddr, uint32_t entry);
++#if defined(ARM64_BOARD_CONFIG_SANTONI)
++extern uint32_t santoni_vtimer_intid;
++extern vm_offset_t gicd_base;
++extern vm_offset_t gicc_base;
++extern void santoni_gic_cpu_init(void);
++extern uint32_t santoni_gic_cpu_iface(unsigned int cpu);
++#endif
+ __END_DECLS
+ 
+ #endif /* _PEXPERT_ARM_PROTOS_H */

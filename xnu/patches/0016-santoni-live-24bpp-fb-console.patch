@@ -1,0 +1,490 @@
+diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
+index a9bb6d4..ae11e35 100644
+--- a/osfmk/arm/arm_init.c
++++ b/osfmk/arm/arm_init.c
+@@ -45,6 +45,7 @@
+ /* ARM64_TODO unify boot.h */
+ #if __arm64__
+ #include <pexpert/arm64/boot.h>
++#include <arm64/santoni_early.h>
+ #elif __arm__
+ #include <pexpert/arm/boot.h>
+ #else
+@@ -154,9 +155,12 @@ arm_init(
+ 	const_boot_args = *args;
+ 	BootArgs = &const_boot_args;
+ 
++	santoni_early_mark(1, "arm_init entered (MMU on)");
++
+ 	cpu_data_init(&BootCpuData);
+ 
+ 	PE_init_platform(FALSE, args);	/* Get platform expert set up */
++	santoni_early_mark(2, "PE_init_platform(FALSE) done");
+ 
+ #if __arm64__
+ 	{
+@@ -215,6 +219,7 @@ arm_init(
+ #endif
+ 
+ 	ml_parse_cpu_topology();
++	santoni_early_mark(3, "ml_parse_cpu_topology done");
+ 
+ 	master_cpu = ml_get_boot_cpu_number();
+ 	assert(master_cpu >= 0 && master_cpu <= ml_get_max_cpu_number());
+@@ -263,12 +268,14 @@ arm_init(
+ 	BootCpuData.cpu_processor->processor_data.thread_timer = &thread->system_timer;
+ 
+ 	cpu_bootstrap();
++	santoni_early_mark(4, "cpu_bootstrap done");
+ 
+ 	rtclock_early_init();
+ 
+ 	kernel_early_bootstrap();
+ 
+ 	cpu_init();
++	santoni_early_mark(5, "cpu_init done");
+ 
+ 	EntropyData.index_ptr = EntropyData.buffer;
+ 
+@@ -318,7 +325,9 @@ arm_init(
+ #endif
+ #endif  /* __ARM_PAN_AVAILABLE__ */
+ 
++	santoni_early_mark(6, "entering arm_vm_init");
+ 	arm_vm_init(xmaxmem, args);
++	santoni_early_mark(12, "arm_vm_init returned");
+ 
+ 	uint32_t debugmode;
+ 	if (PE_parse_boot_argn("debug", &debugmode, sizeof(debugmode)) &&
+@@ -335,6 +344,7 @@ arm_init(
+ 
+ 	/* setup debugging output if one has been chosen */
+ 	PE_init_kprintf(FALSE);
++	santoni_early_mark(13, "PE_init_kprintf done");
+ 
+ 	kprintf("kprintf initialized\n");
+ 
+@@ -381,8 +391,10 @@ arm_init(
+ #endif
+ 
+ 	PE_init_platform(TRUE, &BootCpuData);
++	santoni_early_mark(14, "PE_init_platform(TRUE) done");
+ 	cpu_timebase_init(TRUE);
+ 	fiq_context_init(TRUE);
++	santoni_early_mark(15, "timebase & fiq ready");
+ 
+ 
+ 	/*
+diff --git a/osfmk/arm64/Makefile b/osfmk/arm64/Makefile
+index ad75e8a..ea7e10a 100644
+--- a/osfmk/arm64/Makefile
++++ b/osfmk/arm64/Makefile
+@@ -22,7 +22,7 @@ INSTALL_KF_MD_LIST = $(ARM_HEADER_FILES)
+ 
+ INSTALL_KF_MD_LCL_LIST = machine_kpc.h monotonic.h pgtrace.h $(ARM_HEADER_FILES)
+ 
+-EXPORT_MD_LIST = machine_cpuid.h machine_kpc.h monotonic.h proc_reg.h pgtrace.h
++EXPORT_MD_LIST = machine_cpuid.h machine_kpc.h monotonic.h proc_reg.h pgtrace.h santoni_early.h
+ 
+ 
+ EXPORT_MD_DIR = arm64
+diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
+index 6d3a387..ae8a628 100644
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -40,6 +40,7 @@
+ 
+ #include <arm64/proc_reg.h>
+ #include <arm64/lowglobals.h>
++#include <arm64/santoni_early.h>
+ #include <arm/cpu_data_internal.h>
+ #include <arm/misc_protos.h>
+ #include <pexpert/arm64/boot.h>
+@@ -1057,10 +1058,43 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ 	kasan_init();
+ #endif
+ 
++#if defined(ARM64_BOARD_CONFIG_SANTONI)
++	/*
++	 * Install two 2 MiB Write-Combining L2 block mappings at
++	 * LOW_GLOBAL_BASE_ADDRESS + ARM_TT_L2_SIZE (0xfffffff000200000..0xfffffff000600000)
++	 * covering PA 0x90000000..0x90400000 (ABL 720x1280 24bpp framebuffer at +0x1000),
++	 * so the live framebuffer console survives bootstrap TTBR0 teardown.
++	 */
++	{
++		const vm_offset_t fb_va = LOW_GLOBAL_BASE_ADDRESS + ARM_TT_L2_SIZE;
++		assert(fb_va + 2 * ARM_TT_L2_SIZE <= gVirtBase);
++		tt_entry_t l1 = cpu_tte[(fb_va & ARM_TT_L1_INDEX_MASK) >> ARM_TT_L1_SHIFT];
++		assert((l1 & (ARM_TTE_VALID | ARM_TTE_TYPE_MASK)) == (ARM_TTE_VALID | ARM_TTE_TYPE_TABLE));
++		tt_entry_t *l2 = (tt_entry_t *)phystokv(l1 & ARM_TTE_TABLE_MASK);
++		tt_entry_t *slot = &l2[(fb_va & ARM_TT_L2_INDEX_MASK) >> ARM_TT_L2_SHIFT];
++		slot[0] = 0x90000000ULL | ARM_TTE_VALID | ARM_TTE_TYPE_BLOCK |
++		    ARM_TTE_BLOCK_AP(AP_RWNA) |
++		    ARM_TTE_BLOCK_SH(SH_OUTER_MEMORY) |
++		    ARM_TTE_BLOCK_ATTRINDX(CACHE_ATTRINDX_WRITECOMB) |
++		    ARM_TTE_BLOCK_AF | ARM_TTE_BLOCK_PNX | ARM_TTE_BLOCK_NX;
++		slot[1] = 0x90200000ULL | ARM_TTE_VALID | ARM_TTE_TYPE_BLOCK |
++		    ARM_TTE_BLOCK_AP(AP_RWNA) |
++		    ARM_TTE_BLOCK_SH(SH_OUTER_MEMORY) |
++		    ARM_TTE_BLOCK_ATTRINDX(CACHE_ATTRINDX_WRITECOMB) |
++		    ARM_TTE_BLOCK_AF | ARM_TTE_BLOCK_PNX | ARM_TTE_BLOCK_NX;
++		__asm__ volatile("dsb ishst" ::: "memory");
++	}
++	santoni_early_mark(7, "leaving bootstrap TTBR0");
++#endif /* ARM64_BOARD_CONFIG_SANTONI */
++
+ 	set_mmu_ttb(invalid_ttep & TTBR_BADDR_MASK);
+ 	set_mmu_ttb_alternate(cpu_ttep & TTBR_BADDR_MASK);
+ 	set_tbi();
+ 	flush_mmu_tlb();
++#if defined(ARM64_BOARD_CONFIG_SANTONI)
++	santoni_early_relocate(LOW_GLOBAL_BASE_ADDRESS + ARM_TT_L2_SIZE + 0x1000ULL);
++	santoni_early_mark(9, "TTBR1 live; TLB flushed");
++#endif
+ 
+ 	/*
+ 	 * TODO: We're hardcoding the expected virtual TEXT base here;
+@@ -1080,7 +1114,9 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ 	}
+ 	vm_kernel_etext = segTEXTB + segSizeTEXT + segSizeDATACONST + segSizeTEXTEXEC;
+ 
++	santoni_early_mark(10, "entering pmap_bootstrap");
+ 	pmap_bootstrap((gVirtBase+MEM_SIZE_MAX+ ~0xFFFFFFFFFF800000ULL) & 0xFFFFFFFFFF800000ULL);
++	santoni_early_mark(11, "pmap_bootstrap done");
+ 
+ 	/*
+ 	 * Initialize l3 page table pages :
+diff --git a/osfmk/arm64/santoni_early.c b/osfmk/arm64/santoni_early.c
+new file mode 100644
+index 0000000..475c7d5
+--- /dev/null
++++ b/osfmk/arm64/santoni_early.c
+@@ -0,0 +1,185 @@
++/*
++ * Xiaomi Redmi 4X (santoni) live 24bpp BGR framebuffer console.
++ *
++ * Uses no heap allocation, locks, or per-CPU state so early bootstrap and
++ * panic() can print before VM, threads, or IOKit exist.
++ *
++ * Physical splash framebuffer: 0x90001000, 720x1280, BGR24 (stride 2160 B).
++ * start.s maps [0x90000000..0x90400000) V=P as Write-Combining; arm_vm_init()
++ * installs an alias at LOW_GLOBAL_BASE_ADDRESS + ARM_TT_L2_SIZE before
++ * tearing down bootstrap TTBR0 and calls santoni_early_relocate().
++ */
++#include <arm64/santoni_early.h>
++
++#if defined(ARM64_BOARD_CONFIG_SANTONI)
++#include <stdint.h>
++#include <kern/misc_protos.h>
++
++#define iso_font santoni_iso_font
++static
++#include "../console/iso_font.c"
++#undef iso_font
++
++#define EARLY_WIDTH   720u
++#define EARLY_HEIGHT  1280u
++#define EARLY_STRIDE  (720u * 3u)
++#define EARLY_SCALE   2u
++#define EARLY_CELL_W  (8u * EARLY_SCALE)
++#define EARLY_CELL_H  (16u * EARLY_SCALE)
++#define EARLY_ROWS    ((EARLY_HEIGHT - 32u) / EARLY_CELL_H)
++#define EARLY_COLS    (EARLY_WIDTH / EARLY_CELL_W)
++
++static volatile uint8_t *early_fb = (volatile uint8_t *)(uintptr_t)0x90001000ULL;
++static unsigned int early_row, early_col;
++static unsigned int early_started, early_disabled, early_panicking;
++static uint8_t early_fg_r = 0xffu, early_fg_g = 0xffu, early_fg_b = 0xffu;
++
++static inline void
++santoni_put_px24(unsigned int x, unsigned int y, uint8_t r, uint8_t g, uint8_t b)
++{
++	volatile uint8_t *p = early_fb + y * EARLY_STRIDE + x * 3u;
++	p[0] = b;
++	p[1] = g;
++	p[2] = r;
++}
++
++static void
++santoni_early_clear_row(unsigned int row)
++{
++	unsigned int y0 = row * EARLY_CELL_H;
++	for (unsigned int y = 0; y < EARLY_CELL_H; y++) {
++		volatile uint8_t *line = early_fb + (y0 + y) * EARLY_STRIDE;
++		for (unsigned int i = 0; i < EARLY_STRIDE; i++) {
++			line[i] = 0u;
++		}
++	}
++}
++
++void
++santoni_early_putc(char c)
++{
++	if (early_disabled) {
++		return;
++	}
++	if (!early_started) {
++		early_started = 1;
++		santoni_early_clear_row(0);
++		if (EARLY_ROWS > 1) {
++			santoni_early_clear_row(1);
++		}
++	}
++	if (c == '\r') {
++		early_col = 0;
++		return;
++	}
++	if (c == '\n' || early_col >= EARLY_COLS) {
++		early_col = 0;
++		early_row = (early_row + 1u) % EARLY_ROWS;
++		santoni_early_clear_row(early_row);
++		santoni_early_clear_row((early_row + 1u) % EARLY_ROWS);
++		if (c == '\n') {
++			return;
++		}
++	}
++	const unsigned char *glyph = santoni_iso_font + (unsigned char)c * 16u;
++	unsigned int x0 = early_col * EARLY_CELL_W;
++	unsigned int y0 = early_row * EARLY_CELL_H;
++	for (unsigned int gy = 0; gy < 16u; gy++) {
++		unsigned char bits = glyph[gy];
++		for (unsigned int sy = 0; sy < EARLY_SCALE; sy++) {
++			volatile uint8_t *p = early_fb +
++			    (y0 + gy * EARLY_SCALE + sy) * EARLY_STRIDE + x0 * 3u;
++			for (unsigned int gx = 0; gx < 8u; gx++) {
++				int on = (bits & (1u << gx)) != 0;
++				uint8_t b = on ? early_fg_b : 0u;
++				uint8_t g = on ? early_fg_g : 0u;
++				uint8_t r = on ? early_fg_r : 0u;
++				for (unsigned int sx = 0; sx < EARLY_SCALE; sx++) {
++					p[0] = b;
++					p[1] = g;
++					p[2] = r;
++					p += 3;
++				}
++			}
++		}
++	}
++	early_col++;
++}
++
++static void
++santoni_early_string(const char *s)
++{
++	while (*s) {
++		santoni_early_putc(*s++);
++	}
++}
++
++void
++santoni_early_mark(unsigned int stage, const char *label)
++{
++	if (early_disabled || stage > 22u) {
++		return;
++	}
++	/* Paint a 32x32 progress tile along the bottom strip of the 720x1280 display. */
++	uint8_t r = (uint8_t)((stage & 7u) * 32u);
++	uint8_t g = 0xffu;
++	uint8_t b = (uint8_t)(stage >= 8u ? 0x80u : 0x00u);
++	unsigned int x0 = stage * 32u;
++	if (x0 + 32u <= EARLY_WIDTH) {
++		for (unsigned int y = EARLY_HEIGHT - 32u; y < EARLY_HEIGHT; y++) {
++			for (unsigned int x = x0; x < x0 + 32u; x++) {
++				santoni_put_px24(x, y, r, g, b);
++			}
++		}
++	}
++	__asm__ volatile("dsb sy" ::: "memory");
++	santoni_early_string("SANTONI ");
++	if (stage >= 10u) {
++		santoni_early_putc((char)('0' + stage / 10u));
++	}
++	santoni_early_putc((char)('0' + stage % 10u));
++	santoni_early_string(": ");
++	santoni_early_string(label);
++	santoni_early_putc('\n');
++	__asm__ volatile("dsb sy" ::: "memory");
++}
++
++void
++santoni_early_panic(const char *fmt, va_list *args)
++{
++	if (early_panicking) {
++		return;
++	}
++	early_panicking = 1;
++	early_disabled = 0;
++	early_fg_r = 0xffu;
++	early_fg_g = 0x50u;
++	early_fg_b = 0x50u;
++	santoni_early_string("\n*** SANTONI PANIC: ");
++	if (fmt && args) {
++		va_list copy;
++		va_copy(copy, *args);
++		_doprnt(fmt, &copy, santoni_early_putc, 16);
++		va_end(copy);
++	} else if (fmt) {
++		santoni_early_string(fmt);
++	}
++	santoni_early_putc('\n');
++	__asm__ volatile("dsb sy" ::: "memory");
++}
++
++void
++santoni_early_relocate(uint64_t base)
++{
++	early_fb = (volatile uint8_t *)(uintptr_t)base;
++	__asm__ volatile("dsb sy" ::: "memory");
++	santoni_early_mark(8, "kernel FB VA live");
++}
++
++void
++santoni_early_disable(void)
++{
++	early_disabled = 1;
++	__asm__ volatile("dsb sy" ::: "memory");
++}
++#endif /* ARM64_BOARD_CONFIG_SANTONI */
+diff --git a/osfmk/arm64/santoni_early.h b/osfmk/arm64/santoni_early.h
+new file mode 100644
+index 0000000..2036574
+--- /dev/null
++++ b/osfmk/arm64/santoni_early.h
+@@ -0,0 +1,27 @@
++/*
++ * Xiaomi Redmi 4X (santoni) live 24bpp framebuffer early & serial console.
++ * Valid across bootstrap TTBR0 (PA 0x90001000) and final kernel TTBR1
++ * (relocated to LOW_GLOBAL_BASE_ADDRESS + ARM_TT_L2_SIZE + 0x1000).
++ */
++#ifndef _ARM64_SANTONI_EARLY_H_
++#define _ARM64_SANTONI_EARLY_H_
++
++#include <pexpert/arm64/board_config.h>
++#include <stdarg.h>
++#include <stdint.h>
++
++#if defined(ARM64_BOARD_CONFIG_SANTONI)
++void santoni_early_mark(unsigned int stage, const char *label);
++void santoni_early_putc(char c);
++void santoni_early_panic(const char *fmt, va_list *args);
++void santoni_early_relocate(uint64_t base);
++void santoni_early_disable(void);
++#else
++static inline void santoni_early_mark(unsigned int stage __unused, const char *label __unused) {}
++static inline void santoni_early_putc(char c __unused) {}
++static inline void santoni_early_panic(const char *fmt __unused, va_list *args __unused) {}
++static inline void santoni_early_relocate(uint64_t base __unused) {}
++static inline void santoni_early_disable(void) {}
++#endif
++
++#endif /* _ARM64_SANTONI_EARLY_H_ */
+diff --git a/osfmk/conf/files.arm64 b/osfmk/conf/files.arm64
+index e5234f0..fb51663 100644
+--- a/osfmk/conf/files.arm64
++++ b/osfmk/conf/files.arm64
+@@ -38,6 +38,7 @@ osfmk/arm/locks_arm.c	standard
+ osfmk/arm64/locore.s	standard
+ osfmk/arm64/lowmem_vectors.c	standard
+ osfmk/arm64/sleh.c			standard
++osfmk/arm64/santoni_early.c		standard
+ osfmk/arm64/start.s	standard
+ osfmk/arm64/pinst.s	standard
+ osfmk/arm64/cswitch.s	standard
+diff --git a/osfmk/kern/debug.c b/osfmk/kern/debug.c
+index a09bb89..f426ca1 100644
+--- a/osfmk/kern/debug.c
++++ b/osfmk/kern/debug.c
+@@ -68,6 +68,9 @@
+ #include <kern/sched_prim.h>
+ #include <kern/misc_protos.h>
+ #include <kern/clock.h>
++#if defined(__arm64__)
++#include <arm64/santoni_early.h>
++#endif
+ #include <kern/telemetry.h>
+ #include <kern/ecc.h>
+ #include <kern/kern_cdata.h>
+@@ -561,6 +564,10 @@ panic_trap_to_debugger(const char *panic_format_str, va_list *panic_args, unsign
+ {
+ #pragma clang diagnostic pop
+ 
++#if defined(ARM64_BOARD_CONFIG_SANTONI)
++	santoni_early_panic(panic_format_str, panic_args);
++#endif
++
+ 	if (ml_wants_panic_trap_to_debugger()) {
+ 		ml_panic_trap_to_debugger(panic_format_str, panic_args, reason, ctx, panic_options_mask, panic_caller);
+ 
+diff --git a/pexpert/arm/pe_serial.c b/pexpert/arm/pe_serial.c
+index ff4a301..c341021 100644
+--- a/pexpert/arm/pe_serial.c
++++ b/pexpert/arm/pe_serial.c
+@@ -25,6 +25,7 @@
+ #include <pexpert/arm/consistent_debug.h>
+ #include <pexpert/arm64/board_config.h>
+ #include <arm64/proc_reg.h>
++#include <arm64/santoni_early.h>
+ #endif
+ 
+ struct pe_serial_functions {
+@@ -663,6 +664,47 @@ static struct pe_serial_functions dockchannel_uart_serial_functions =
+ 
+ #endif /* DOCKCHANNEL_UART */
+ 
++#if defined(ARM64_BOARD_CONFIG_SANTONI)
++static void
++santoni_fbcon_init(void)
++{
++}
++
++static int
++santoni_fbcon_tr0(void)
++{
++	return 1;
++}
++
++static void
++santoni_fbcon_td0(int c)
++{
++	santoni_early_putc((char)c);
++}
++
++static int
++santoni_fbcon_rr0(void)
++{
++	return 0;
++}
++
++static int
++santoni_fbcon_rd0(void)
++{
++	return -1;
++}
++
++static struct pe_serial_functions santoni_fbcon_serial_functions =
++{
++	.uart_init = santoni_fbcon_init,
++	.uart_set_baud_rate = NULL,
++	.tr0 = santoni_fbcon_tr0,
++	.td0 = santoni_fbcon_td0,
++	.rr0 = santoni_fbcon_rr0,
++	.rd0 = santoni_fbcon_rd0
++};
++#endif /* ARM64_BOARD_CONFIG_SANTONI */
++
+ /*****************************************************************************/
+ 
+ int
+@@ -689,6 +731,12 @@ serial_init(void)
+ 		kprintf("reinit serial\n");
+ 		return 1;
+ 	}
++#if defined(ARM64_BOARD_CONFIG_SANTONI)
++	gPESF = &santoni_fbcon_serial_functions;
++	gPESF->uart_init();
++	uart_initted = 1;
++	return 1;
++#endif
+ 	dccmode = 0;
+ 	if (PE_parse_boot_argn("dcc", &dccmode, sizeof (dccmode))) {
+ 		gPESF = &dcc_serial_functions;

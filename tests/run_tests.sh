@@ -78,7 +78,18 @@ for path, expect_intid in [(sys.argv[1], 20), (sys.argv[2], 27)]:
 print("ok   ADT verified: iPhone8,1 / N71AP / A9 chip-id 0x8000 / santoni QGIC2 (20 & 27)")
 PY
 
-echo "== 5. Assemble 32-bit AArch32 EL0 PID 1 probe (armv7s) =="
+echo "== 5. Build & verify 32-bit AArch32 EL0 PID 1 Mach-O probe (armv7s) =="
 "$CC" -target armv7s-apple-ios10.3 -c tools/santoni-init32.S -o "$OUT/santoni-init32.o"
-ls -l "$OUT/santoni-init32.o"
+python3 tools/mkinit32.py "$OUT/santoni-init32.o" "$OUT/init32.macho"
+python3 - "$OUT/init32.macho" <<'PY'
+import struct, sys
+b = open(sys.argv[1], "rb").read()
+magic, cpu, cpusub, ftype, ncmds, _, flags = struct.unpack_from("<7I", b, 0)
+assert magic == 0xFEEDFACE, hex(magic)
+assert cpu == 12, cpu
+assert cpusub == 11, cpusub
+assert ftype == 2, ftype
+assert (len(b) & 0xFFF) == 0, len(b)
+print(f"ok   init32.macho verified: MH_MAGIC=0xfeedface armv7s static Mach-O ({len(b)} B)")
+PY
 echo "ok   All ios10-santoni host tests passed"

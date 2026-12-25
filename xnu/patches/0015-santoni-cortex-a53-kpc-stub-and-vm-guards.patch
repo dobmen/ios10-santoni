@@ -1,0 +1,338 @@
+diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
+index dc0cb74..6d3a387 100644
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -621,31 +621,36 @@ arm_vm_prot_init(boot_args * args)
+ 	 * routines to assume they will have a physically contiguous chunk of memory to deal
+ 	 * with during bootstrap, while reclaiming this memory later.
+ 	 */
+-	arm_vm_page_granular_RWNX(gVirtBase, segPRELINKTEXTB - gVirtBase, use_small_page_mappings); // Memory for the VM
++	if (segPRELINKTEXTB >= gVirtBase) {
++		arm_vm_page_granular_RWNX(gVirtBase, segPRELINKTEXTB - gVirtBase, use_small_page_mappings); // Memory for the VM
+ 
+-	/* Map coalesced kext TEXT segment RWNX for now */
+-	arm_vm_page_granular_RWNX(segPRELINKTEXTB, segSizePRELINKTEXT, FALSE); // Refined in OSKext::readPrelinkedExtensions
++		/* Map coalesced kext TEXT segment RWNX for now */
++		arm_vm_page_granular_RWNX(segPRELINKTEXTB, segSizePRELINKTEXT, FALSE); // Refined in OSKext::readPrelinkedExtensions
+ 
+-	/* Map coalesced kext DATA_CONST segment RWNX (could be empty) */
+-	arm_vm_page_granular_RWNX(segPLKDATACONSTB, segSizePLKDATACONST, FALSE); // Refined in OSKext::readPrelinkedExtensions
++		/* Map coalesced kext DATA_CONST segment RWNX (could be empty) */
++		arm_vm_page_granular_RWNX(segPLKDATACONSTB, segSizePLKDATACONST, FALSE); // Refined in OSKext::readPrelinkedExtensions
+ 
+-	/* Map coalesced kext TEXT_EXEC segment RWX (could be empty) */
+-	arm_vm_page_granular_ROX(segPLKTEXTEXECB, segSizePLKTEXTEXEC, FALSE); // Refined in OSKext::readPrelinkedExtensions
++		/* Map coalesced kext TEXT_EXEC segment RWX (could be empty) */
++		arm_vm_page_granular_ROX(segPLKTEXTEXECB, segSizePLKTEXTEXEC, FALSE); // Refined in OSKext::readPrelinkedExtensions
+ 
+-	/* if new segments not present, set space between PRELINK_TEXT and xnu TEXT to RWNX
+-	 * otherwise we no longer expecting any space between the coalesced kext read only segments and xnu rosegments
+-	 */
+-	if (!segSizePLKDATACONST && !segSizePLKTEXTEXEC) {
+-		arm_vm_page_granular_RWNX(segPRELINKTEXTB + segSizePRELINKTEXT, segTEXTB - (segPRELINKTEXTB + segSizePRELINKTEXT), FALSE);
+-	} else {
+-		/*
+-		 * If we have the new segments, we should still protect the gap between kext
+-		 * read-only pages and kernel read-only pages, in the event that this gap
+-		 * exists.
++		/* if new segments not present, set space between PRELINK_TEXT and xnu TEXT to RWNX
++		 * otherwise we no longer expecting any space between the coalesced kext read only segments and xnu rosegments
+ 		 */
+-		if ((segPLKDATACONSTB + segSizePLKDATACONST) < segTEXTB) {
+-			arm_vm_page_granular_RWNX(segPLKDATACONSTB + segSizePLKDATACONST, segTEXTB - (segPLKDATACONSTB + segSizePLKDATACONST), FALSE);
++		if (!segSizePLKDATACONST && !segSizePLKTEXTEXEC) {
++			arm_vm_page_granular_RWNX(segPRELINKTEXTB + segSizePRELINKTEXT, segTEXTB - (segPRELINKTEXTB + segSizePRELINKTEXT), FALSE);
++		} else {
++			/*
++			 * If we have the new segments, we should still protect the gap between kext
++			 * read-only pages and kernel read-only pages, in the event that this gap
++			 * exists.
++			 */
++			if ((segPLKDATACONSTB + segSizePLKDATACONST) < segTEXTB) {
++				arm_vm_page_granular_RWNX(segPLKDATACONSTB + segSizePLKDATACONST, segTEXTB - (segPLKDATACONSTB + segSizePLKDATACONST), FALSE);
++			}
+ 		}
++	} else if (segTEXTB > gVirtBase) {
++		/* Static kernel without prelinked kext segments: map RAM below __TEXT. */
++		arm_vm_page_granular_RWNX(gVirtBase, segTEXTB - gVirtBase, use_small_page_mappings);
+ 	}
+ 
+ 	/*
+@@ -655,16 +660,24 @@ arm_vm_prot_init(boot_args * args)
+ 	 *
+ 	 * TEXT segment contains mach headers and other non-executable data. This will become RONX later.
+ 	 */
+-	arm_vm_page_granular_RNX(segTEXTB, segSizeTEXT, FALSE);
++	if (segSizeTEXTEXEC > 0) {
++		arm_vm_page_granular_RNX(segTEXTB, segSizeTEXT, FALSE);
+ 
+-	/* Can DATACONST start out and stay RNX?
+-	 * NO, stuff in this segment gets modified during startup (viz. mac_policy_init()/mac_policy_list)
+-	 * Make RNX in prot_finalize
+-	 */
+-	arm_vm_page_granular_RWNX(segDATACONSTB, segSizeDATACONST, FALSE);
++		/* Can DATACONST start out and stay RNX?
++		 * NO, stuff in this segment gets modified during startup (viz. mac_policy_init()/mac_policy_list)
++		 * Make RNX in prot_finalize
++		 */
++		arm_vm_page_granular_RWNX(segDATACONSTB, segSizeDATACONST, FALSE);
+ 
+-	/* TEXTEXEC contains read only executable code: becomes ROX in prot_finalize */
+-	arm_vm_page_granular_RWX(segTEXTEXECB, segSizeTEXTEXEC, FALSE);
++		/* TEXTEXEC contains read only executable code: becomes ROX in prot_finalize */
++		arm_vm_page_granular_RWX(segTEXTEXECB, segSizeTEXTEXEC, FALSE);
++	} else {
++		/* Static kernel without __TEXT_EXEC: __TEXT holds executable code. */
++		arm_vm_page_granular_RWX(segTEXTB, segSizeTEXT, FALSE);
++		if (segSizeDATACONST > 0) {
++			arm_vm_page_granular_RWNX(segDATACONSTB, segSizeDATACONST, FALSE);
++		}
++	}
+ 
+ 
+ 	/* DATA segment will remain RWNX */
+@@ -722,18 +735,26 @@ arm_vm_prot_finalize(boot_args * args)
+ 	 * should be immediately followed by XNU's TEXT segment
+ 	 */
+ 
+-	ml_static_mfree(gVirtBase, segPRELINKTEXTB - gVirtBase);
++	if (segPRELINKTEXTB >= gVirtBase) {
++		ml_static_mfree(gVirtBase, segPRELINKTEXTB - gVirtBase);
+ 
+-	if (!segSizePLKDATACONST && !segSizePLKTEXTEXEC) {
+-		/* If new segments not present, PRELINK_TEXT is not dynamically sized, free DRAM between it and xnu TEXT */
+-		ml_static_mfree(segPRELINKTEXTB + segSizePRELINKTEXT, segTEXTB - (segPRELINKTEXTB + segSizePRELINKTEXT));
++		if (!segSizePLKDATACONST && !segSizePLKTEXTEXEC) {
++			/* If new segments not present, PRELINK_TEXT is not dynamically sized, free DRAM between it and xnu TEXT */
++			ml_static_mfree(segPRELINKTEXTB + segSizePRELINKTEXT, segTEXTB - (segPRELINKTEXTB + segSizePRELINKTEXT));
++		}
++	} else if (segTEXTB > gVirtBase) {
++		ml_static_mfree(gVirtBase, segTEXTB - gVirtBase);
+ 	}
+ 
+ 	/*
+ 	 * LowResetVectorBase patching should be done by now, so tighten executable
+ 	 * protections.
+ 	 */
+-	arm_vm_page_granular_ROX(segTEXTEXECB, segSizeTEXTEXEC, FALSE);
++	if (segSizeTEXTEXEC > 0) {
++		arm_vm_page_granular_ROX(segTEXTEXECB, segSizeTEXTEXEC, FALSE);
++	} else {
++		arm_vm_page_granular_ROX(segTEXTB, segSizeTEXT, FALSE);
++	}
+ 
+ 	/* tighten permissions on kext read only data and code */
+ 	if (segSizePLKDATACONST && segSizePLKTEXTEXEC) {
+@@ -754,7 +775,8 @@ arm_vm_prot_finalize(boot_args * args)
+ 	 * and will become immutable.
+ 	 */
+ #endif
+-	arm_vm_page_granular_RNX(segDATACONSTB, segSizeDATACONST, FALSE);
++	if (segSizeDATACONST > 0)
++		arm_vm_page_granular_RNX(segDATACONSTB, segSizeDATACONST, FALSE);
+ 
+ #ifndef __ARM_L1_PTW__
+ 	FlushPoC_Dcache();
+@@ -1052,8 +1074,10 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ 	vm_kernel_slid_top = vm_prelink_einfo;
+ 	vm_kernel_slide = segTEXTB-0xfffffff007004000;
+ 	vm_kernel_stext = segTEXTB;
+-	assert(segDATACONSTB == segTEXTB + segSizeTEXT);
+-	 assert(segTEXTEXECB == segDATACONSTB + segSizeDATACONST);
++	if (segSizeDATACONST || segSizeTEXTEXEC) {
++		assert(segDATACONSTB == segTEXTB + segSizeTEXT);
++		assert(segTEXTEXECB == segDATACONSTB + segSizeDATACONST);
++	}
+ 	vm_kernel_etext = segTEXTB + segSizeTEXT + segSizeDATACONST + segSizeTEXTEXEC;
+ 
+ 	pmap_bootstrap((gVirtBase+MEM_SIZE_MAX+ ~0xFFFFFFFFFF800000ULL) & 0xFFFFFFFFFF800000ULL);
+diff --git a/osfmk/arm64/kpc.c b/osfmk/arm64/kpc.c
+index b1eae91..69561eb 100644
+--- a/osfmk/arm64/kpc.c
++++ b/osfmk/arm64/kpc.c
+@@ -41,6 +41,180 @@
+ #include <kern/monotonic.h>
+ #endif /* MONOTONIC */
+ 
++#if defined(ARM64_BOARD_CONFIG_SANTONI)
++/*
++ * santoni: Cortex-A53 has no Apple PMU (S3_1_C15_* / S3_2_C15_* system
++ * registers trap with an undefined-instruction exception at EL1). Provide a
++ * zero-counter stub so kperf links and cpu_idle/cpu_idle_exit never touch
++ * Apple-proprietary PMU registers.
++ */
++
++static boolean_t santoni_kpc_whitelist_disabled = TRUE;
++
++uint32_t
++kpc_rawpmu_config_count(void)
++{
++	return 0;
++}
++
++int
++kpc_get_rawpmu_config(kpc_config_t *configv __unused)
++{
++	return 0;
++}
++
++void
++kpc_arch_init(void)
++{
++}
++
++boolean_t
++kpc_is_running_fixed(void)
++{
++	return FALSE;
++}
++
++boolean_t
++kpc_is_running_configurable(uint64_t pmc_mask __unused)
++{
++	return FALSE;
++}
++
++uint32_t
++kpc_fixed_count(void)
++{
++	return 0;
++}
++
++uint32_t
++kpc_configurable_count(void)
++{
++	return 0;
++}
++
++uint32_t
++kpc_fixed_config_count(void)
++{
++	return 0;
++}
++
++uint32_t
++kpc_configurable_config_count(uint64_t pmc_mask __unused)
++{
++	return 0;
++}
++
++int
++kpc_get_fixed_config(kpc_config_t *configv __unused)
++{
++	return 0;
++}
++
++uint64_t
++kpc_fixed_max(void)
++{
++	return 0;
++}
++
++uint64_t
++kpc_configurable_max(void)
++{
++	return 0;
++}
++
++int
++kpc_get_all_cpus_counters(uint32_t classes __unused, int *curcpu, uint64_t *buf __unused)
++{
++	if (curcpu) {
++		*curcpu = cpu_number();
++	}
++	return 0;
++}
++
++int
++kpc_get_fixed_counters(uint64_t *counterv __unused)
++{
++	return 0;
++}
++
++int
++kpc_get_configurable_counters(uint64_t *counterv __unused, uint64_t pmc_mask __unused)
++{
++	return 0;
++}
++
++int
++kpc_get_configurable_config(kpc_config_t *configv __unused, uint64_t pmc_mask __unused)
++{
++	return 0;
++}
++
++void
++kpc_pmi_handler(cpu_id_t source __unused)
++{
++}
++
++uint32_t
++kpc_get_classes(void)
++{
++	return 0;
++}
++
++int
++kpc_set_running_arch(struct kpc_running_remote *mp_config __unused)
++{
++	return ENOTSUP;
++}
++
++int
++kpc_set_period_arch(struct kpc_config_remote *mp_config __unused)
++{
++	return ENOTSUP;
++}
++
++int
++kpc_set_config_arch(struct kpc_config_remote *mp_config __unused)
++{
++	return ENOTSUP;
++}
++
++void
++kpc_idle(void)
++{
++}
++
++void
++kpc_idle_exit(void)
++{
++}
++
++int
++kpc_set_sw_inc(uint32_t mask __unused)
++{
++	return ENOTSUP;
++}
++
++int
++kpc_disable_whitelist(int val)
++{
++	santoni_kpc_whitelist_disabled = val ? TRUE : FALSE;
++	return 0;
++}
++
++int
++kpc_get_whitelist_disabled(void)
++{
++	return santoni_kpc_whitelist_disabled;
++}
++
++int
++kpc_get_pmu_version(void)
++{
++	return KPC_PMU_ERROR;
++}
++
++#else /* !ARM64_BOARD_CONFIG_SANTONI */
++
+ /*
+  * PMCs 8 and 9 were added to Hurricane and to maintain the existing bit
+  * positions of the other PMCs, their configuration bits start at position 32.
+@@ -1133,3 +1307,4 @@ kpc_get_pmu_version(void)
+ {
+ 	return KPC_PMU_ARM_APPLE;
+ }
++#endif /* !ARM64_BOARD_CONFIG_SANTONI */

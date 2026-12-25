@@ -1,0 +1,44 @@
+diff --git a/bsd/miscfs/mockfs/mockfs_fsnode.c b/bsd/miscfs/mockfs/mockfs_fsnode.c
+index c6a2582..0cad140 100644
+--- a/bsd/miscfs/mockfs/mockfs_fsnode.c
++++ b/bsd/miscfs/mockfs/mockfs_fsnode.c
+@@ -339,7 +339,7 @@ int mockfs_fsnode_vnode(mockfs_fsnode_t fsnp, vnode_t * vpp)
+ 			if (!ubc_mem_object)
+ 				panic("mockfs_fsvnode failed to get ubc_mem_object for a new vnode");
+ 
+-			rvalue = pager_map_to_phys_contiguous(ubc_mem_object, 0, (mockfs_mnt->mockfs_memdev_base << PAGE_SHIFT), fsnp->size);
++			rvalue = pager_map_to_phys_contiguous(ubc_mem_object, 0, ((uint64_t)mockfs_mnt->mockfs_memdev_base << 12), fsnp->size);
+ 
+ 			if (rvalue)
+ 				panic("mockfs_fsnode_vnode failed to create fictitious pages for a memory-backed device; rvalue = %d", rvalue);
+diff --git a/bsd/miscfs/mockfs/mockfs_vfsops.c b/bsd/miscfs/mockfs/mockfs_vfsops.c
+index 6116e53..ed9514f 100644
+--- a/bsd/miscfs/mockfs/mockfs_vfsops.c
++++ b/bsd/miscfs/mockfs/mockfs_vfsops.c
+@@ -103,7 +103,12 @@ int mockfs_mountroot(mount_t mp, vnode_t rvp, __unused vfs_context_t ctx)
+ 		 * For the moment, we won't try to optimize when mi_phys is true.
+ 		 */
+ 		if (!mockfs_mount_data->mockfs_physical_memory) {
+-			mockfs_mount_data->mockfs_memory_backed = memdev_info.mi_mdev;
++			/*
++			 * Only a physical memory device can be mapped directly via
++			 * pager_map_to_phys_contiguous(); a virtual RAMDisk (IOKit
++			 * /chosen/memory-map/RAMDisk) must go through normal md0 I/O.
++			 */
++			mockfs_mount_data->mockfs_memory_backed = memdev_info.mi_mdev && memdev_info.mi_phys;
+ 			mockfs_mount_data->mockfs_physical_memory = memdev_info.mi_phys;
+ 			mockfs_mount_data->mockfs_memdev_base = memdev_info.mi_base;
+ 			mockfs_mount_data->mockfs_memdev_size = memdev_info.mi_size;
+diff --git a/config/MASTER.arm64.santoni b/config/MASTER.arm64.santoni
+index df7e652..0e87201 100644
+--- a/config/MASTER.arm64.santoni
++++ b/config/MASTER.arm64.santoni
+@@ -15,7 +15,7 @@
+ #  BSD_RELEASE =    [ BSD_BASE no_printf_str no_kprintf_str ]
+ #  BSD_DEV =        [ BSD_BASE config_imageboot config_coredump config_vnguard ]
+ #  BSD_DEBUG =      [ BSD_BASE config_imageboot config_coredump config_vnguard ]
+-#  FILESYS_BASE =   [ devfs fifo fs_compression config_protect config_fse routefs quota namedstreams ]
++#  FILESYS_BASE =   [ devfs fifo mockfs fs_compression config_protect config_fse routefs quota namedstreams ]
+ #  FILESYS_RELEASE= [ FILESYS_BASE ]
+ #  FILESYS_DEV =    [ FILESYS_BASE fdesc ]
+ #  FILESYS_DEBUG =  [ FILESYS_BASE fdesc ]

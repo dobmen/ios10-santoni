@@ -60,6 +60,7 @@ jobs:
             shim/out/Image
             shim/out/shim-boot.img
             shim/out/init.macho
+            shim/out/init32.macho
           retention-days: 14
 
   build-xnu-4570-macos:
@@ -133,13 +134,42 @@ jobs:
               shasum -a 256 "$k" >> out/artifacts/SHA256SUMS || true
             fi
           done
+          if [ -f out/artifacts/mach.development.santoni.unstripped ]; then
+            echo "Auditing Cortex-A53 ARMv8.0-A ISA safety (zero LSE/PAC/PAN/Apple-S3)..."
+            python3 - out/artifacts/mach.development.santoni.unstripped <<'PY'
+import re, subprocess, sys
+dis = subprocess.check_output(["otool", "-tv", sys.argv[1]], text=True)
+bad_isa = re.compile(r"\t(ldadd|stadd|ldclr|stclr|ldset|stset|ldeor|steor|swp|cas|casa|casl|casal|ldapr|paci|auti|retab|braa|blraa|xpac)[a-z0-9]*\b")
+bad_pan = re.compile(r"\tmsr\s+pan\b", re.I)
+bad_s3 = re.compile(r"\t(mrs|msr)\s+.*s3_", re.I)
+isa_n = pan_n = s3_n = 0
+for line in dis.splitlines():
+    if bad_isa.search(line): isa_n += 1
+    if bad_pan.search(line): pan_n += 1
+    if bad_s3.search(line): s3_n += 1
+print(f"ISA audit: LSE/PAC/LDAPR={isa_n}, PAN={pan_n}, Apple_S3={s3_n}")
+assert isa_n == 0 and pan_n == 0 and s3_n == 0, f"Unsafe instructions found: isa={isa_n} pan={pan_n} s3={s3_n}"
+PY
+          fi
           python3 tools/mkadt.py out/artifacts/santoni-ios10.adt --native
           python3 tools/mkadt.py out/artifacts/santoni-ios10-qemu.adt --qemu --native
           if [ -f out/artifacts/mach.development.santoni ] && [ -f out/shim/Image ]; then
-            CMDLINE="debug=0x14e serial=3 disable_kprintf_output=0 cs_enforcement_disable=1 rd=emmcroot0 emmcrw=1 rootrw=1 wdt=-1 -v keepsyms=1 santoni"
+            CMDLINE="debug=0x14e serial=3 disable_kprintf_output=0 cs_enforcement_disable=1 rd=emmcroot0 emmcrw=1 rootrw=1 cpus=1 wdt=-1 -v keepsyms=1 santoni"
             python3 tools/mkpayload.py out/artifacts/mach.development.santoni out/artifacts/santoni-ios10.adt out/artifacts/payload.bin --cmdline "$CMDLINE"
             python3 tools/mkbootimg.py --kernel out/shim/Image --ramdisk out/artifacts/payload.bin --output out/artifacts/santoni-ios10-boot.img --base 0x80000000 --pagesize 2048 --header_version 0 --cmdline "$CMDLINE"
             shasum -a 256 out/artifacts/santoni-ios10-boot.img >> out/artifacts/SHA256SUMS
+            if [ -f out/shim/init.macho ]; then
+              CMDLINE64="debug=0x14e serial=3 disable_kprintf_output=0 cs_enforcement_disable=1 rd=md0 cpus=1 wdt=-1 -v keepsyms=1 santoni"
+              python3 tools/mkpayload.py out/artifacts/mach.development.santoni out/artifacts/santoni-ios10.adt out/artifacts/payload-init64.bin --cmdline "$CMDLINE64" --ramdisk out/shim/init.macho
+              python3 tools/mkbootimg.py --kernel out/shim/Image --ramdisk out/artifacts/payload-init64.bin --output out/artifacts/santoni-ios10-init64-boot.img --base 0x80000000 --pagesize 2048 --header_version 0 --cmdline "$CMDLINE64"
+              shasum -a 256 out/artifacts/santoni-ios10-init64-boot.img >> out/artifacts/SHA256SUMS
+            fi
+            if [ -f out/shim/init32.macho ]; then
+              CMDLINE32="debug=0x14e serial=3 disable_kprintf_output=0 cs_enforcement_disable=1 rd=md0 cpus=1 wdt=-1 -v keepsyms=1 santoni"
+              python3 tools/mkpayload.py out/artifacts/mach.development.santoni out/artifacts/santoni-ios10.adt out/artifacts/payload-init32.bin --cmdline "$CMDLINE32" --ramdisk out/shim/init32.macho
+              python3 tools/mkbootimg.py --kernel out/shim/Image --ramdisk out/artifacts/payload-init32.bin --output out/artifacts/santoni-ios10-init32-boot.img --base 0x80000000 --pagesize 2048 --header_version 0 --cmdline "$CMDLINE32"
+              shasum -a 256 out/artifacts/santoni-ios10-init32-boot.img >> out/artifacts/SHA256SUMS
+            fi
           fi
           ls -la out/artifacts
 
