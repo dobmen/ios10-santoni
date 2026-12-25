@@ -1,0 +1,217 @@
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+index 25395d3..e0d9461 100644
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -725,6 +725,9 @@ bsd_init(void)
+ 	 * Initialize the calendar.
+ 	 */
+ 	bsd_init_kprintf("calling IOKitInitializeTime\n");
++#if defined(ARM64_BOARD_CONFIG_SANTONI)
++	kprintf("SANTONI BOOT: calling IOKitInitializeTime\n");
++#endif
+ 	IOKitInitializeTime();
+ 
+ 	bsd_init_kprintf("calling ubc_init\n");
+@@ -796,6 +799,9 @@ bsd_init(void)
+ 	psem_lock_init();
+ 
+ 	pthread_init();
++#if defined(ARM64_BOARD_CONFIG_SANTONI)
++	kprintf("SANTONI BOOT: pthread_init done\n");
++#endif
+ 	/* POSIX Shm and Sem */
+ 	bsd_init_kprintf("calling pshm_cache_init\n");
+ 	pshm_cache_init();
+@@ -937,6 +943,9 @@ bsd_init(void)
+ 		int err;
+ 
+ 		bsd_init_kprintf("calling setconf\n");
++#if defined(ARM64_BOARD_CONFIG_SANTONI)
++	kprintf("SANTONI BOOT: calling setconf + vfs_mountroot\n");
++#endif
+ 		setconf();
+ #if NFSCLIENT
+ 		netboot = (mountroot == netboot_mountroot);
+@@ -1076,6 +1085,9 @@ bsdinit_task(void)
+ 
+ 	bsd_init_kprintf("bsd_do_post - done");
+ 
++#if defined(ARM64_BOARD_CONFIG_SANTONI)
++	kprintf("SANTONI BOOT: calling load_init_program (PID 1)\n");
++#endif
+ 	load_init_program(p);
+ 	lock_trace = 1;
+ }
+diff --git a/bsd/kern/pthread_shims.c b/bsd/kern/pthread_shims.c
+index c8e42fc..e3af45e 100644
+--- a/bsd/kern/pthread_shims.c
++++ b/bsd/kern/pthread_shims.c
+@@ -268,9 +268,89 @@ proc_usynch_thread_qos_squash_override_for_resource(thread_t thread,
+ 
+ /* kernel (core) to kext shims */
+ 
++#if defined(ARM64_BOARD_CONFIG_SANTONI)
++static void santoni_pth_init(void) {}
++static int santoni_pth_fill_pwq(proc_t p __unused, void *pwq __unused) { return 0; }
++static void santoni_pth_wq_exit(struct proc *p __unused) {}
++static void santoni_pth_wq_mark_exiting(struct proc *p __unused) {}
++static void santoni_pth_wq_yielded(void) {}
++static void santoni_pth_hashinit(proc_t p __unused) {}
++static void santoni_pth_hashdelete(proc_t p __unused) {}
++static int santoni_pth_create(struct proc *p __unused, user_addr_t f __unused, user_addr_t a __unused, user_addr_t s __unused, user_addr_t pt __unused, uint32_t fl __unused, user_addr_t *rv __unused) { return ENOTSUP; }
++static int santoni_pth_register(struct proc *p __unused, user_addr_t ts __unused, user_addr_t wq __unused, int ps __unused, user_addr_t dv __unused, user_addr_t tc __unused, uint64_t dq __unused, int32_t *rv) { if (rv) *rv = 0; return 0; }
++static int santoni_pth_register2(struct proc *p __unused, user_addr_t ts __unused, user_addr_t wq __unused, uint32_t fl __unused, user_addr_t sh __unused, user_addr_t tc __unused, uint32_t dq __unused, uint32_t tsd __unused, int32_t *rv) { if (rv) *rv = 0; return 0; }
++static int santoni_pth_terminate(struct proc *p __unused, user_addr_t sa __unused, size_t sz __unused, uint32_t kp __unused, uint32_t sem __unused, int32_t *rv) { if (rv) *rv = 0; return 0; }
++static int santoni_pth_selfid(struct proc *p __unused, uint64_t *rv) { if (rv) *rv = thread_tid(current_thread()); return 0; }
++static int santoni_pth_wq_kernret(struct proc *p __unused, int op __unused, user_addr_t it __unused, int af __unused, int pr __unused, int32_t *rv) { if (rv) *rv = 0; return ENOTSUP; }
++static int santoni_pth_wq_open(struct proc *p __unused, int32_t *rv) { if (rv) *rv = 0; return 0; }
++static int santoni_pth_ctl(struct proc *p __unused, user_addr_t c __unused, user_addr_t a1 __unused, user_addr_t a2 __unused, user_addr_t a3 __unused, int *rv) { if (rv) *rv = 0; return ENOTSUP; }
++static int santoni_psynch_m(proc_t p __unused, user_addr_t m __unused, uint32_t mg __unused, uint32_t ug __unused, uint64_t t __unused, uint32_t fl __unused, uint32_t *rv) { if (rv) *rv = 0; return ENOTSUP; }
++static int santoni_psynch_cvb(proc_t p __unused, user_addr_t cv __unused, uint64_t l __unused, uint64_t u __unused, uint32_t fl __unused, user_addr_t m __unused, uint64_t mg __unused, uint64_t t __unused, uint32_t *rv) { if (rv) *rv = 0; return ENOTSUP; }
++static int santoni_psynch_cvs(proc_t p __unused, user_addr_t cv __unused, uint64_t l __unused, uint32_t u __unused, int tp __unused, user_addr_t m __unused, uint64_t mg __unused, uint64_t t __unused, uint32_t fl __unused, uint32_t *rv) { if (rv) *rv = 0; return ENOTSUP; }
++static int santoni_psynch_cvw(proc_t p __unused, user_addr_t cv __unused, uint64_t l __unused, uint32_t u __unused, user_addr_t m __unused, uint64_t mg __unused, uint32_t fl __unused, int64_t sec __unused, uint32_t nsec __unused, uint32_t *rv) { if (rv) *rv = 0; return ENOTSUP; }
++static int santoni_psynch_cvclr(proc_t p __unused, user_addr_t cv __unused, uint32_t cg __unused, uint32_t ug __unused, uint32_t sg __unused, uint32_t pc __unused, uint32_t ps __unused, uint32_t fl __unused, int *rv) { if (rv) *rv = 0; return 0; }
++static int santoni_psynch_rw(proc_t p __unused, user_addr_t rw __unused, uint32_t l __unused, uint32_t u __unused, uint32_t wc __unused, int fl __unused, uint32_t *rv) { if (rv) *rv = 0; return ENOTSUP; }
++static sched_call_t santoni_wq_sched_cb(void) { return NULL; }
++static thread_t santoni_wq_reqthreads(struct proc *p __unused, int n __unused, workq_reqthreads_req_t r __unused) { return THREAD_NULL; }
++static integer_t santoni_qos_from_pri(unsigned long pri __unused, unsigned long *fl) { if (fl) *fl = 0; return THREAD_QOS_UNSPECIFIED; }
++static uint32_t santoni_pwq_kdp(proc_t p __unused) { return 0; }
++static unsigned long santoni_pri_canon(unsigned long pri, boolean_t prop __unused) { return pri; }
++static boolean_t santoni_wq_unbound(thread_t th __unused, int qos __unused) { return FALSE; }
++static void santoni_pth_find_owner(thread_t th __unused, struct stackshot_thread_waitinfo *wi __unused) {}
++static void *santoni_pth_get_kwq(thread_t th __unused) { return NULL; }
++static int santoni_wq_threadreq(struct proc *p __unused, workq_threadreq_t r __unused, enum workq_threadreq_type t __unused, unsigned long pri __unused, int fl __unused) { return ENOTSUP; }
++static int santoni_wq_threadreq_mod(struct proc *p __unused, workq_threadreq_t r __unused, enum workq_threadreq_op op __unused, unsigned long a1 __unused, int a2 __unused) { return ENOTSUP; }
++
++static const struct pthread_functions_s santoni_pthread_functions = {
++	.version = PTHREAD_FUNCTIONS_TABLE_VERSION,
++	.pthread_init = santoni_pth_init,
++	.fill_procworkqueue = santoni_pth_fill_pwq,
++	.workqueue_exit = santoni_pth_wq_exit,
++	.workqueue_mark_exiting = santoni_pth_wq_mark_exiting,
++	.workqueue_thread_yielded = santoni_pth_wq_yielded,
++	.pth_proc_hashinit = santoni_pth_hashinit,
++	.pth_proc_hashdelete = santoni_pth_hashdelete,
++	.bsdthread_create = santoni_pth_create,
++	.bsdthread_register = santoni_pth_register,
++	.bsdthread_terminate = santoni_pth_terminate,
++	.thread_selfid = santoni_pth_selfid,
++	.workq_kernreturn = santoni_pth_wq_kernret,
++	.workq_open = santoni_pth_wq_open,
++	.psynch_mutexwait = santoni_psynch_m,
++	.psynch_mutexdrop = santoni_psynch_m,
++	.psynch_cvbroad = santoni_psynch_cvb,
++	.psynch_cvsignal = santoni_psynch_cvs,
++	.psynch_cvwait = santoni_psynch_cvw,
++	.psynch_cvclrprepost = santoni_psynch_cvclr,
++	.psynch_rw_longrdlock = santoni_psynch_rw,
++	.psynch_rw_rdlock = santoni_psynch_rw,
++	.psynch_rw_unlock = santoni_psynch_rw,
++	.psynch_rw_wrlock = santoni_psynch_rw,
++	.psynch_rw_yieldwrlock = santoni_psynch_rw,
++	.workqueue_get_sched_callback = santoni_wq_sched_cb,
++	.bsdthread_register2 = santoni_pth_register2,
++	.bsdthread_ctl = santoni_pth_ctl,
++	.workq_reqthreads = santoni_wq_reqthreads,
++	.thread_qos_from_pthread_priority = santoni_qos_from_pri,
++	.get_pwq_state_kdp = santoni_pwq_kdp,
++	.pthread_priority_canonicalize2 = santoni_pri_canon,
++	.workq_thread_has_been_unbound = santoni_wq_unbound,
++	.pthread_find_owner = santoni_pth_find_owner,
++	.pthread_get_thread_kwq = santoni_pth_get_kwq,
++	.workq_threadreq = santoni_wq_threadreq,
++	.workq_threadreq_modify = santoni_wq_threadreq_mod,
++};
++#endif /* ARM64_BOARD_CONFIG_SANTONI */
++
+ void
+ pthread_init(void)
+ {
++#if defined(ARM64_BOARD_CONFIG_SANTONI)
++	if (!pthread_functions) {
++		pthread_functions = &santoni_pthread_functions;
++		kprintf("SANTONI: registered built-in fallback pthread_functions\n");
++	}
++#endif
+ 	if (!pthread_functions) {
+ 		panic("pthread kernel extension not loaded (function table is NULL).");
+ 	}
+diff --git a/iokit/Kernel/SantoniCPU.cpp b/iokit/Kernel/SantoniCPU.cpp
+index 96461f7..f02a3c6 100644
+--- a/iokit/Kernel/SantoniCPU.cpp
++++ b/iokit/Kernel/SantoniCPU.cpp
+@@ -188,6 +188,8 @@ SantoniCPU::startAll(void *arg __unused, wait_result_t result __unused)
+ 		}
+ 	}
+ 
++	IOSleep(10);
++	IOLog("SANTONI CPU: IOSleep(10) virtual timer OK\n");
+ 	thread_terminate(current_thread());
+ }
+ 
+diff --git a/iokit/Kernel/SantoniPlatformExpert.cpp b/iokit/Kernel/SantoniPlatformExpert.cpp
+index a75d41c..5b6adf2 100644
+--- a/iokit/Kernel/SantoniPlatformExpert.cpp
++++ b/iokit/Kernel/SantoniPlatformExpert.cpp
+@@ -30,7 +30,8 @@ SantoniPlatformExpert::start(IOService *provider)
+ 		return false;
+ 	}
+ 	registerService();
+-	IOLog("SANTONI: platform expert registered\n");
++	IOService::publishResource("IORTC", this);
++	IOLog("SANTONI: platform expert registered (IORTC published)\n");
+ 	return true;
+ }
+ 
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index ba10f9a..801b790 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -1334,6 +1334,11 @@ sleh_irq(arm_saved_state_t *state)
+ 	}
+ 
+ 	if (intid == santoni_vtimer_intid) {
++		static int santoni_vtimer_logged = 0;
++		if (!santoni_vtimer_logged) {
++			santoni_vtimer_logged = 1;
++			kprintf("SANTONI TIMER: first vtimer IRQ fired (intid=%u)\n", intid);
++		}
+ 		sleh_interrupt_handler_prologue(state, DBG_INTR_TYPE_TIMER);
+ 		cdp->cpu_decrementer = -1;
+ 		rtclock_intr(TRUE);
+diff --git a/osfmk/kern/startup.c b/osfmk/kern/startup.c
+index c76524b..d13278c 100644
+--- a/osfmk/kern/startup.c
++++ b/osfmk/kern/startup.c
+@@ -543,6 +543,9 @@ kernel_bootstrap_thread(void)
+ #ifdef	IOKIT
+ 	kernel_bootstrap_log("PE_init_iokit");
+ 	PE_init_iokit();
++#if defined(ARM64_BOARD_CONFIG_SANTONI)
++	kprintf("SANTONI BOOT: PE_init_iokit returned\n");
++#endif
+ #endif
+ 
+ 	assert(ml_get_interrupts_enabled() == FALSE);
+@@ -592,7 +595,10 @@ kernel_bootstrap_thread(void)
+ 	/*
+ 	 *  Finalize protections on statically mapped pages now that comm page mapping is established.
+ 	 */
+-	arm_vm_prot_finalize(PE_state.bootArgs); 
++	arm_vm_prot_finalize(PE_state.bootArgs);
++#if defined(ARM64_BOARD_CONFIG_SANTONI)
++	kprintf("SANTONI BOOT: arm_vm_prot_finalize done\n");
++#endif
+ #endif
+ 
+ #if CONFIG_SCHED_SFI
+@@ -626,6 +632,9 @@ kernel_bootstrap_thread(void)
+ 	 *	Start the user bootstrap.
+ 	 */
+ #ifdef	MACH_BSD
++#if defined(ARM64_BOARD_CONFIG_SANTONI)
++	kprintf("SANTONI BOOT: entering bsd_init\n");
++#endif
+ 	bsd_init();
+ #endif
+ 
