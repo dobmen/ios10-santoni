@@ -1,0 +1,100 @@
+diff --git a/bsd/dev/arm/kern_machdep.c b/bsd/dev/arm/kern_machdep.c
+index 312952a..ca50f44 100644
+--- a/bsd/dev/arm/kern_machdep.c
++++ b/bsd/dev/arm/kern_machdep.c
+@@ -68,10 +68,9 @@ grade_binary(cpu_type_t exectype, cpu_subtype_t execsubtype)
+ 				return 8;
+ 			}
+ 			break;
+-
+-
++		}
+ 		break;
+-#else /* __arm64__ */
++#endif /* __arm64__ */
+ 
+ 	case CPU_TYPE_ARM:
+ 		switch (hostsubtype) {
+@@ -162,7 +161,7 @@ v7:
+ 			}
+ 			break;
+ 		}
+-#endif /* __arm64__ */
++		break;
+ 	}
+ 
+ 	return 0;
+diff --git a/osfmk/arm64/bsd_arm64.c b/osfmk/arm64/bsd_arm64.c
+index 726b12b..05246aa 100644
+--- a/osfmk/arm64/bsd_arm64.c
++++ b/osfmk/arm64/bsd_arm64.c
+@@ -98,7 +98,7 @@ arm_get_mach_syscall_args(struct arm_saved_state *state, struct mach_call_args *
+ 		} else if (reg_count <= 9) {
+ 			bcopy((char*)saved_state32(state), (char*)dest, sizeof(uint32_t) * 7);
+ 			bcopy((char*)&saved_state32(state)->r[8], ((char*)dest) + sizeof(uint32_t) * 7, 
+-					reg_count - 7);
++					sizeof(uint32_t) * (reg_count - 7));
+ 		} else {
+ 			panic("Trap with %d words of args? We only support 9.", reg_count);
+ 		}
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index ba7484a..bb85897 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -419,6 +419,14 @@ sleh_synchronous(arm_context_t *context, uint32_t esr, vm_offset_t far)
+ 		ml_set_interrupts_enabled(TRUE);
+ 
+ 	switch (class) {
++	case ESR_EC_SVC_32:
++		if (!is_saved_state32(state) || !PSR64_IS_USER(get_saved_state_cpsr(state))) {
++			panic("Invalid SVC_32 context");
++		}
++
++		handle_svc(state);
++		break;
++
+ 	case ESR_EC_SVC_64:
+ 		if (!is_saved_state64(state) || !PSR64_IS_USER(get_saved_state_cpsr(state))) {
+ 			panic("Invalid SVC_64 context");
+@@ -1212,14 +1220,24 @@ static void
+ handle_mach_absolute_time_trap(arm_saved_state_t *state)
+ {
+ 	uint64_t now = mach_absolute_time();
+-	saved_state64(state)->x[0] = now;
++	if (is_saved_state32(state)) {
++		saved_state32(state)->r[0] = (uint32_t)now;
++		saved_state32(state)->r[1] = (uint32_t)(now >> 32);
++	} else {
++		saved_state64(state)->x[0] = now;
++	}
+ }
+ 
+ static void
+ handle_mach_continuous_time_trap(arm_saved_state_t *state)
+ {
+ 	uint64_t now = mach_continuous_time();
+-	saved_state64(state)->x[0] = now;
++	if (is_saved_state32(state)) {
++		saved_state32(state)->r[0] = (uint32_t)now;
++		saved_state32(state)->r[1] = (uint32_t)(now >> 32);
++	} else {
++		saved_state64(state)->x[0] = now;
++	}
+ }
+ 
+ static void
+@@ -1390,8 +1408,12 @@ thread_syscall_return(kern_return_t error)
+ 	thread = current_thread();
+ 	state = get_user_regs(thread);
+ 
+-	assert(is_saved_state64(state));
+-	saved_state64(state)->x[0] = error;
++	if (is_saved_state32(state)) {
++		saved_state32(state)->r[0] = error;
++	} else {
++		assert(is_saved_state64(state));
++		saved_state64(state)->x[0] = error;
++	}
+ 
+ #if DEBUG || DEVELOPMENT
+ 	kern_allocation_name_t

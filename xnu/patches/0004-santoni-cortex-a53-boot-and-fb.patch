@@ -1,0 +1,73 @@
+diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
+index 2776c8f..a6f75be 100644
+--- a/osfmk/arm64/start.s
++++ b/osfmk/arm64/start.s
+@@ -396,6 +396,18 @@ LEXT(start_first_cpu)
+ 	mov		x20, x0
+ 	mov		x21, xzr
+ 
++#if defined(SANTONI)
++	/* Stage 0: write white marker band to ABL simplefb (0x90001000) with MMU off */
++	movz	x0, #0x1000
++	movk	x0, #0x9000, lsl #16
++	mov		w1, #-1
++	mov		x2, #(720 * 32)
++1:	str		w1, [x0], #4
++	subs	x2, x2, #1
++	b.ne	1b
++	dsb		sy
++#endif
++
+ 	// Set low reset vector before attempting any loads
+ 	adrp	x0, EXT(LowExceptionVectorBase)@page
+ 	add		x0, x0, EXT(LowExceptionVectorBase)@pageoff
+@@ -535,6 +547,30 @@ Linvalidate_bootstrap:							// do {
+ 	 */
+ 	create_l2_block_entries x0, x0, x2, x5, x10, x11, x12, x13
+ 
++#if defined(SANTONI)
++	/*
++	 * Map Qualcomm ABL continuous-splash framebuffer (0x90000000 - 0x90400000)
++	 * as two 2 MiB Normal Non-Cacheable (Write-Combining) L2 blocks in the
++	 * V=P L2 table (x2) so early framebuffer debug writes survive MMU enable.
++	 */
++	movz	x10, #0x0000
++	movk	x10, #0x9000, lsl #16
++	mov		x11, #(ARM_TTE_TYPE_BLOCK | ARM_TTE_VALID | ARM_TTE_BLOCK_SH(SH_OUTER_MEMORY) | ARM_TTE_BLOCK_ATTRINDX(CACHE_ATTRINDX_WRITECOMB) | ARM_TTE_BLOCK_AF)
++	orr		x11, x11, #(ARM_TTE_BLOCK_PNX | ARM_TTE_BLOCK_NX)
++	orr		x11, x11, x10
++	and		x12, x10, #(ARM_TT_L2_INDEX_MASK)
++	lsr		x12, x12, #(ARM_TT_L2_SHIFT)
++	str		x11, [x2, x12, lsl #TTE_SHIFT]
++
++	add		x10, x10, #0x200000
++	mov		x11, #(ARM_TTE_TYPE_BLOCK | ARM_TTE_VALID | ARM_TTE_BLOCK_SH(SH_OUTER_MEMORY) | ARM_TTE_BLOCK_ATTRINDX(CACHE_ATTRINDX_WRITECOMB) | ARM_TTE_BLOCK_AF)
++	orr		x11, x11, #(ARM_TTE_BLOCK_PNX | ARM_TTE_BLOCK_NX)
++	orr		x11, x11, x10
++	and		x12, x10, #(ARM_TT_L2_INDEX_MASK)
++	lsr		x12, x12, #(ARM_TT_L2_SHIFT)
++	str		x11, [x2, x12, lsl #TTE_SHIFT]
++#endif
++
+ #if !__ARM64_TWO_LEVEL_PMAP__
+ 	/* Create entry for L2 table in KVA L1 table
+ 	 * create_l1_table_entry(virt_base, L1 table, L2 table, scratch1, scratch2, scratch3)
+@@ -670,6 +706,18 @@ common_start:
+ 	MSR_SCTLR_EL1_X0
+ 	isb		sy
+ 
++#if defined(SANTONI)
++	/* Stage 1: write blue marker band to simplefb after MMU enable */
++	movz	x0, #0x7400
++	movk	x0, #0x9001, lsl #16
++	mov		w1, #0xff
++	mov		x2, #(720 * 32)
++1:	str		w1, [x0], #4
++	subs	x2, x2, #1
++	b.ne	1b
++	dsb		sy
++#endif
++
+ #if (!CONFIG_KERNEL_INTEGRITY || (CONFIG_KERNEL_INTEGRITY && !defined(KERNEL_INTEGRITY_WT)))
+ 	/* Watchtower
+ 	 *

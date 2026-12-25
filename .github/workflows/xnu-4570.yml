@@ -1,0 +1,122 @@
+name: xnu-4570-santoni
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_config:
+        description: XNU kernel configuration (DEVELOPMENT / RELEASE / DEBUG)
+        default: DEVELOPMENT
+      keep_going:
+        description: Pass -k to make to collect all compile errors in one CI run
+        type: boolean
+        default: true
+  push:
+    branches: [main]
+    paths:
+      - "xnu/patches/**"
+      - "shim/**"
+      - "tools/**"
+      - "tests/**"
+      - ".github/workflows/xnu-4570.yml"
+
+concurrency:
+  group: xnu-4570-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify-shim-and-patches:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install clang/lld toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld llvm python3 git cpio
+
+      - name: Verify patches apply cleanly to upstream xnu-4570.1.46
+        run: |
+          git clone --depth 1 --branch xnu-4570.1.46 https://github.com/apple-oss-distributions/xnu.git xnu-src
+          for p in xnu/patches/*.patch; do
+            echo "Checking $p"
+            git -C xnu-src apply --check "$PWD/$p"
+            git -C xnu-src apply "$PWD/$p"
+          done
+
+      - name: Build Santoni ARM64 boot shim and run host tests
+        run: |
+          bash shim/build.sh
+
+      - name: Upload shim artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: santoni-ios10-shim
+          path: |
+            shim/out/Image
+            shim/out/shim-boot.img
+            shim/out/init.macho
+          retention-days: 14
+
+  build-xnu-4570-macos:
+    needs: verify-shim-and-patches
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Inspect Xcode and SDKs
+        run: |
+          xcodebuild -version
+          xcodebuild -showsdks
+          xcrun --find clang
+          xcrun --find mig
+
+      - name: Clone xnu-4570.1.46 and apply Santoni + AArch32 patches
+        run: |
+          git clone --depth 1 --branch xnu-4570.1.46 https://github.com/apple-oss-distributions/xnu.git xnu-src
+          for p in xnu/patches/*.patch; do
+            echo "Applying $p"
+            git -C xnu-src apply "$PWD/$p"
+          done
+
+      - name: Build XNU 4570.1.46 (ARM64 / SANTONI)
+        env:
+          KERNEL_CONFIG: ${{ inputs.kernel_config || 'DEVELOPMENT' }}
+          KEEP_GOING: ${{ inputs.keep_going != false && '-k' || '' }}
+        run: |
+          set -o pipefail
+          SDK_PATH=$(xcrun --sdk iphoneos --show-sdk-path)
+          echo "Using iPhoneOS SDK: $SDK_PATH"
+          mkdir -p out/obj out/sym out/dst
+          make -C xnu-src $KEEP_GOING \
+            SDKROOT="$SDK_PATH" \
+            ARCH_CONFIGS=ARM64 \
+            MACHINE_CONFIGS=SANTONI \
+            KERNEL_CONFIGS="$KERNEL_CONFIG" \
+            OBJROOT="$PWD/out/obj" \
+            SYMROOT="$PWD/out/sym" \
+            DSTROOT="$PWD/out/dst" \
+            BUILD_WERROR=0 \
+            DO_CTFCONVERT=0 \
+            DO_CTFMERGE=0 \
+            DO_CTFMACHO=0 \
+            LDFLAGS_KERNEL_SDK="" \
+            2>&1 | tee out/build.log
+
+      - name: Collect kernel and build log
+        if: always()
+        run: |
+          mkdir -p out/artifacts
+          cp out/build.log out/artifacts/ || true
+          find out/obj out/dst -maxdepth 4 -name 'kernel.*' -exec cp {} out/artifacts/ \; 2>/dev/null || true
+          python3 tools/mkadt.py out/artifacts/santoni-ios10.adt --native
+          python3 tools/mkadt.py out/artifacts/santoni-ios10-qemu.adt --qemu --native
+          ls -la out/artifacts
+
+      - name: Upload XNU 4570 artifacts
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: xnu-4570-santoni-${{ inputs.kernel_config || 'DEVELOPMENT' }}
+          path: out/artifacts/
+          retention-days: 14

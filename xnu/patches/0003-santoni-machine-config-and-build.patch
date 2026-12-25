@@ -1,0 +1,242 @@
+diff --git a/config/MASTER.arm64.santoni b/config/MASTER.arm64.santoni
+new file mode 100644
+index 0000000..a79478c
+--- /dev/null
++++ b/config/MASTER.arm64.santoni
+@@ -0,0 +1,73 @@
++#
++# Xiaomi Redmi 4X (santoni) — XNU 4570.1.46 ARM64 configuration
++# Targets iOS 10.3.3 (iPhone 6s / N71AP) userland with 32-bit (AArch32)
++# and 64-bit (AArch64) EL0 execution on Cortex-A53 (4 KiB page granule).
++#
++######################################################################
++#
++#  Standard Configurations:
++#
++#  KERNEL_BASE =    [ arm64 xsmall config_embedded config_requires_u32_munging ]
++#  KERNEL_RELEASE = [ KERNEL_BASE ]
++#  KERNEL_DEV =     [ KERNEL_BASE development mach_assert config_xnupost proc_ref_debug os_reason_debug ]
++#  KERNEL_DEBUG =   [ KERNEL_BASE debug mach_assert config_xnupost config_ltable_stats config_ltable_debug config_waitq_stats config_waitq_debug ]
++#  BSD_BASE =       [ mach_bsd config_workqueue psynch config_proc_uuid_policy config_personas ]
++#  BSD_RELEASE =    [ BSD_BASE no_printf_str no_kprintf_str ]
++#  BSD_DEV =        [ BSD_BASE config_imageboot config_coredump config_vnguard ]
++#  BSD_DEBUG =      [ BSD_BASE config_imageboot config_coredump config_vnguard ]
++#  FILESYS_BASE =   [ devfs fifo fs_compression config_protect config_fse routefs quota namedstreams ]
++#  FILESYS_RELEASE= [ FILESYS_BASE ]
++#  FILESYS_DEV =    [ FILESYS_BASE fdesc ]
++#  FILESYS_DEBUG =  [ FILESYS_BASE fdesc ]
++#  NFS =            [ nfsclient nfsserver ]
++#  SKYWALK_BASE =   [ skywalk config_nexus_user_pipe config_nexus_kernel_pipe config_nexus_monitor config_nexus_flowswitch config_nexus_netif ]
++#  SKYWALK_RELEASE = [ SKYWALK_BASE ]
++#  SKYWALK_DEV =    [ SKYWALK_BASE ]
++#  SKYWALK_DEBUG =  [ SKYWALK_BASE ]
++#  NETWORKING =     [ inet tcpdrop_synfin bpfilter inet6 ipv6send if_bridge traffic_mgt dummynet ah_all_crypto packet_mangler if_fake ]
++#  VPN =            [ ipsec flow_divert necp content_filter ]
++#  PF =             [ pf ]
++#  MULTIPATH =      [ multipath mptcp ]
++#  IOKIT_BASE =     [ iokit iokitcpp no_kextd no_kernel_hid config_sleep ]
++#  IOKIT_RELEASE =  [ IOKIT_BASE ]
++#  IOKIT_DEV =      [ IOKIT_BASE iokitstats iotracking ]
++#  IOKIT_DEBUG =    [ IOKIT_BASE iokitstats iotracking ]
++#  LIBKERN_BASE =   [ libkerncpp config_kec_fips zlib crypto_sha2 ]
++#  LIBKERN_RELEASE =[ LIBKERN_BASE ]
++#  LIBKERN_DEV =    [ LIBKERN_BASE iotracking ]
++#  LIBKERN_DEBUG =  [ LIBKERN_BASE iotracking ]
++#  PERF_DBG_BASE =  [ mach_kdp config_serial_kdp MONOTONIC_BASE kperf kpc ]
++#  PERF_DBG_RELEASE=[ PERF_DBG_BASE ist_kdebug ]
++#  PERF_DBG_DEV =   [ PERF_DBG_BASE config_dtrace zleaks kdp_interactive_debugging alternate_debugger interrupt_masked_debug ]
++#  PERF_DBG_DEBUG = [ PERF_DBG_BASE config_dtrace zleaks kdp_interactive_debugging alternate_debugger interrupt_masked_debug ]
++#  MACH_BASE =      [ mach slidable config_ecc_logging vc_progress_white mdebug ipc_debug importance_inheritance config_atm config_coalitions config_iosched config_library_validation config_sysdiagnose config_telemetry config_mach_bridge_recv_time ]
++#  MACH_RELEASE =   [ MACH_BASE config_skip_precise_user_kernel_time debugger_for_zone_info ]
++#  MACH_DEV =       [ MACH_BASE task_zone_info config_io_accounting importance_trace ]
++#  MACH_DEBUG =     [ MACH_BASE task_zone_info config_io_accounting importance_trace importance_debug ]
++#  SCHED_BASE =     [ config_sched_traditional config_sched_multiq config_sched_deferred_ast ]
++#  SCHED_RELEASE =  [ SCHED_BASE ]
++#  SCHED_DEV =      [ SCHED_BASE ]
++#  SCHED_DEBUG =    [ SCHED_BASE config_sched_grrr config_sched_proto ]
++#  VM_BASE =        [ vm_pressure_events jetsam freeze memorystatus config_code_decryption phantom_cache config_secluded_memory config_background_queue config_cs_validation_bitmap ]
++#  VM_RELEASE =     [ VM_BASE ]
++#  VM_DEV =         [ VM_BASE dynamic_codesigning ]
++#  VM_DEBUG =       [ VM_BASE dynamic_codesigning ]
++#  SECURITY =       [ config_macf ]
++#  RELEASE =        [ KERNEL_RELEASE BSD_RELEASE FILESYS_RELEASE SKYWALK_RELEASE NETWORKING PF MULTIPATH VPN IOKIT_RELEASE LIBKERN_RELEASE PERF_DBG_RELEASE MACH_RELEASE SCHED_RELEASE VM_RELEASE SECURITY ]
++#  DEVELOPMENT =    [ KERNEL_DEV     BSD_DEV     FILESYS_DEV NFS SKYWALK_DEV     NETWORKING PF MULTIPATH VPN IOKIT_DEV     LIBKERN_DEV     PERF_DBG_DEV     MACH_DEV     SCHED_DEV     VM_DEV     SECURITY ]
++#  DEBUG =          [ KERNEL_DEBUG   BSD_DEBUG   FILESYS_DEBUG   SKYWALK_DEBUG   NETWORKING PF MULTIPATH VPN IOKIT_DEBUG   LIBKERN_DEBUG   PERF_DBG_DEBUG   MACH_DEBUG   SCHED_DEBUG   VM_DEBUG   SECURITY ]
++#
++######################################################################
++#
++machine		"arm64"						# <arm64>
++
++makeoptions	OSFMK_MACHINE = "arm64"				# <mach>
++
++options		COUNT_SYSCALLS		# count bsd system calls 	# <countcalls>
++options		TRASH_VFP_ON_SAVE	# <debug,trash_vfp>
++options		ALTERNATE_DEBUGGER	# <alternate_debugger>
++
++options		CONFIG_VNODES=1024		# <xsmall>
++options		CONFIG_FREEZE_SUSPENDED_MIN=4	# <xsmall>
++options		CONFIG_MACH_APPROXIMATE_TIME
++options		INTERRUPT_MASKED_DEBUG=1	# <interrupt_masked_debug>
+diff --git a/makedefs/MakeInc.def b/makedefs/MakeInc.def
+index 4eca357..b2c7ee7 100644
+--- a/makedefs/MakeInc.def
++++ b/makedefs/MakeInc.def
+@@ -9,7 +9,7 @@
+ #
+ # Architecture Configuration options
+ #
+-SUPPORTED_ARCH_CONFIGS := X86_64 X86_64H
++SUPPORTED_ARCH_CONFIGS := X86_64 X86_64H ARM64
+ 
+ #
+ # Kernel Configuration options
+@@ -22,6 +22,13 @@ SUPPORTED_KERNEL_CONFIGS = RELEASE DEVELOPMENT DEBUG PROFILE KASAN
+ 
+ SUPPORTED_X86_64_MACHINE_CONFIGS = NONE
+ SUPPORTED_X86_64H_MACHINE_CONFIGS = NONE
++SUPPORTED_ARM64_MACHINE_CONFIGS = S5L8960X T7000 S8000 T8010 SANTONI
++
++MACHINE_FLAGS_ARM64_S5L8960X = -DARM64_BOARD_CONFIG_S5L8960X
++MACHINE_FLAGS_ARM64_T7000    = -DARM64_BOARD_CONFIG_T7000
++MACHINE_FLAGS_ARM64_S8000    = -DARM64_BOARD_CONFIG_S8000
++MACHINE_FLAGS_ARM64_T8010    = -DARM64_BOARD_CONFIG_T8010
++MACHINE_FLAGS_ARM64_SANTONI  = -DARM64_BOARD_CONFIG_SANTONI -mcpu=cortex-a53
+ 
+ 
+ #
+@@ -188,6 +195,7 @@ endef
+ 
+ ARCH_FLAGS_X86_64	  = -arch x86_64
+ ARCH_FLAGS_X86_64H	  = -arch x86_64h
++ARCH_FLAGS_ARM64	  = -arch arm64
+ 
+ 
+ 
+@@ -227,6 +235,13 @@ CFLAGS_X86_64	= -Dx86_64 -DX86_64 -D__X86_64__ -DLP64 \
+ 				-DPAGE_SIZE_FIXED -mkernel -msoft-float
+ 
+ CFLAGS_X86_64H = $(CFLAGS_X86_64)
++CFLAGS_ARM64   = -Darm64 -DARM64 -D__ARM64__ -DLP64 -mkernel -mno-implicit-float
++
++CFLAGS_RELEASEARM64     = -O2
++CFLAGS_DEVELOPMENTARM64 = -O2
++CFLAGS_KASANARM64       = $(CFLAGS_DEVELOPMENTARM64)
++CFLAGS_DEBUGARM64       = -O0
++CFLAGS_PROFILEARM64     = -O2
+ 
+ 
+ CFLAGS_RELEASEX86_64 = -O2
+@@ -314,6 +329,7 @@ SFLAGS_PROFILE	=
+ 
+ SFLAGS_X86_64	= $(CFLAGS_X86_64)
+ SFLAGS_X86_64H	= $(CFLAGS_X86_64H)
++SFLAGS_ARM64	= $(CFLAGS_ARM64)
+ 
+ SFLAGS	= $(SFLAGS_GEN) \
+ 		  $($(addsuffix $(CURRENT_MACHINE_CONFIG),MACHINE_FLAGS_$(CURRENT_ARCH_CONFIG)_)) \
+@@ -424,6 +440,19 @@ LDFLAGS_KERNEL_DEVELOPMENTX86_64H = $(LDFLAGS_KERNEL_RELEASEX86_64H)
+ LDFLAGS_KERNEL_KASANX86_64H = $(LDFLAGS_KERNEL_RELEASEX86_64H)
+ LDFLAGS_KERNEL_PROFILEX86_64H = $(LDFLAGS_KERNEL_RELEASEX86_64H)
+ 
++# Compact 39-bit ARM64 kernel VA layout for 4 KiB page granule (SANTONI Cortex-A53)
++ARM64_LINK_ADDR = 0xfffffff007004000
++LDFLAGS_KERNEL_RELEASEARM64 = \
++	-Wl,-pie \
++	-Wl,-segaddr,__TEXT,$(ARM64_LINK_ADDR) \
++	-Wl,-segalign,0x1000 \
++	-Wl,-no_zero_fill_sections \
++	$(LDFLAGS_NOSTRIP_FLAG)
++LDFLAGS_KERNEL_DEBUGARM64 = $(LDFLAGS_KERNEL_RELEASEARM64)
++LDFLAGS_KERNEL_DEVELOPMENTARM64 = $(LDFLAGS_KERNEL_RELEASEARM64)
++LDFLAGS_KERNEL_KASANARM64 = $(LDFLAGS_KERNEL_RELEASEARM64)
++LDFLAGS_KERNEL_PROFILEARM64 = $(LDFLAGS_KERNEL_RELEASEARM64)
++
+ 
+ LDFLAGS_KERNEL	= $(LDFLAGS_KERNEL_GEN) \
+ 		  $(LDFLAGS_KERNEL_SDK) \
+diff --git a/pexpert/pexpert/arm64/Makefile b/pexpert/pexpert/arm64/Makefile
+index 6bdb8fc..a23d5d3 100644
+--- a/pexpert/pexpert/arm64/Makefile
++++ b/pexpert/pexpert/arm64/Makefile
+@@ -16,6 +16,7 @@ DATAFILES = \
+ 	T7000.h \
+ 	S8000.h \
+ 	T8010.h \
++	SANTONI.h \
+ 	cyclone.h \
+ 	typhoon.h \
+ 	twister.h \
+diff --git a/pexpert/pexpert/arm64/SANTONI.h b/pexpert/pexpert/arm64/SANTONI.h
+new file mode 100644
+index 0000000..8e107a7
+--- /dev/null
++++ b/pexpert/pexpert/arm64/SANTONI.h
+@@ -0,0 +1,33 @@
++/*
++ * Xiaomi Redmi 4X (santoni) — Qualcomm MSM8937 / MSM8940 (Snapdragon 435)
++ * Octa-core ARMv8.0-A Cortex-A53, 4 KiB page granule, QGIC2 (GICv2).
++ */
++#ifndef _PEXPERT_ARM64_SANTONI_H
++#define _PEXPERT_ARM64_SANTONI_H
++
++#define SANTONI                         1
++#define SWEET                           1
++#define NO_MONITOR                      1
++#define NO_ECORE                        1
++
++#define ARM_ARCH_TIMER                  1
++#define __ARM_ARCH__                    8
++#define __ARM_VMSA__                    8
++#define __ARM_VFP__                     4
++#define __ARM_COHERENT_CACHE__          1
++#define __ARM_DEBUG__                   7
++#define __ARM_ENABLE_SWAP__             1
++#define __ARM_V8_CRYPTO_EXTENSIONS__    1
++#define __ARM_PAN_AVAILABLE__           0
++#define __ARM_16K_PG__                  0
++
++/* Qualcomm MSM8937 / MSM8940 uses memory-mapped QGIC2 (GICv2), not GICv3. */
++#define HAS_GIC_V3                      0
++#define SANTONI_VTIMER_INTID            20
++#define SANTONI_IPI_SGI                 1
++
++#ifndef ASSEMBLER
++#define PLATFORM_PANIC_LOG_DISABLED     1
++#endif
++
++#endif /* !_PEXPERT_ARM64_SANTONI_H */
+diff --git a/pexpert/pexpert/arm64/board_config.h b/pexpert/pexpert/arm64/board_config.h
+index ecf6fe7..bda0226 100644
+--- a/pexpert/pexpert/arm64/board_config.h
++++ b/pexpert/pexpert/arm64/board_config.h
+@@ -102,6 +102,14 @@
+ #define CPU_COUNT 3
+ #endif  /* ARM64_BOARD_CONFIG_T8011 */
+ 
++#ifdef ARM64_BOARD_CONFIG_SANTONI
++#include <pexpert/arm64/SANTONI.h>
++#define __ARM_L2CACHE_SIZE_LOG__ 20
++#define ARM_BOARD_WFE_TIMEOUT_NS 1000
++#define ARM_BOARD_CLASS_SANTONI
++#define MAX_CPUS 8
++#endif  /* ARM64_BOARD_CONFIG_SANTONI */
++
+ 
+ 
+ 
+diff --git a/pexpert/pexpert/arm64/boot.h b/pexpert/pexpert/arm64/boot.h
+index c665c47..fa03323 100644
+--- a/pexpert/pexpert/arm64/boot.h
++++ b/pexpert/pexpert/arm64/boot.h
+@@ -13,7 +13,11 @@
+ #include <pexpert/arm/consistent_debug.h>
+ #include <pexpert/arm/protos.h>
+ 
++#if defined(ARM64_BOARD_CONFIG_SANTONI)
++#define BOOT_LINE_LENGTH        608
++#else
+ #define BOOT_LINE_LENGTH        256
++#endif
+ 
+ /*
+  * Video information.. 

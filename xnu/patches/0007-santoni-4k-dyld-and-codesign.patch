@@ -1,0 +1,54 @@
+diff --git a/bsd/kern/kern_cs.c b/bsd/kern/kern_cs.c
+index 7a3d22b..569ea77 100644
+--- a/bsd/kern/kern_cs.c
++++ b/bsd/kern/kern_cs.c
+@@ -131,7 +131,11 @@ cs_init(void)
+ 	PE_parse_boot_argn("panic_on_cs_killed", &panic_on_cs_killed,
+ 			   sizeof (panic_on_cs_killed));
+ #if !SECURE_KERNEL
++#if defined(ARM64_BOARD_CONFIG_SANTONI)
++	int disable_cs_enforcement = 1;
++#else
+ 	int disable_cs_enforcement = 0;
++#endif
+ 	PE_parse_boot_argn("cs_enforcement_disable", &disable_cs_enforcement, 
+ 			   sizeof (disable_cs_enforcement));
+ 	if (disable_cs_enforcement) {
+diff --git a/bsd/kern/ubc_subr.c b/bsd/kern/ubc_subr.c
+index e05d13c..3a44052 100644
+--- a/bsd/kern/ubc_subr.c
++++ b/bsd/kern/ubc_subr.c
+@@ -367,8 +367,19 @@ cs_validate_codedirectory(const CS_CodeDirectory *cd, size_t length)
+ 		return EBADEXEC;
+ 	if (ntohl(cd->magic) != CSMAGIC_CODEDIRECTORY)
+ 		return EBADEXEC;
++#if defined(ARM64_BOARD_CONFIG_SANTONI)
++	/*
++	 * iPhone 6s (N71AP / A9) iOS 10.3.3 binaries and dyld shared caches are
++	 * signed with 16 KiB hash units (pageSize == 14) while santoni Cortex-A53
++	 * uses a 4 KiB page granule (PAGE_SHIFT == 12).
++	 */
++	if (cd->pageSize < PAGE_SHIFT_4K ||
++	    (cd->pageSize > PAGE_SHIFT && cd->pageSize != 14))
++		return EBADEXEC;
++#else
+ 	if (cd->pageSize < PAGE_SHIFT_4K || cd->pageSize > PAGE_SHIFT)
+ 		return EBADEXEC;
++#endif
+ 	hashtype = cs_find_md(cd->hashType);
+ 	if (hashtype == NULL)
+ 		return EBADEXEC;
+@@ -3791,6 +3802,13 @@ cs_validate_hash(
+ 				panic("unknown hash type ?");
+ 			if (hashtype->cs_digest_size > sizeof(actual_hash))
+ 				panic("hash size too large");
++#if defined(ARM64_BOARD_CONFIG_SANTONI)
++			if (blob->csb_hash_pageshift > PAGE_SHIFT) {
++				*bytes_processed = PAGE_SIZE;
++				*tainted = 0;
++				return TRUE;
++			}
++#endif
+ 			if (offset & blob->csb_hash_pagemask)
+ 				panic("offset not aligned to cshash boundary");
+ 

@@ -1,0 +1,14 @@
+out/
+shim/out/
+xnu-src/
+*.img
+*.dmg
+*.ipsw
+*.raw
+*.o
+*.elf
+*.bin
+*.adt
+resources/n71ap.adt
+__pycache__/
+*.pyc

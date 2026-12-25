@@ -1,0 +1,163 @@
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index bb85897..6c3f7b9 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -1313,6 +1313,44 @@ sleh_irq(arm_saved_state_t *state)
+ 	uint32_t *   new_entropy_data_ptr = NULL;
+ 	cpu_data_t * cdp                  = getCpuDatap();
+ 
++#if defined(ARM64_BOARD_CONFIG_SANTONI)
++	/*
++	 * Qualcomm MSM8937 / MSM8940 QGIC2: read GICC_IAR, dispatch virtual
++	 * timer PPI (rtclock_intr), SGI IPI (cpu_signal_handler), or device SPI,
++	 * then write GICC_EOIR.
++	 */
++	if (gicc_base == 0) {
++		return;
++	}
++	uint32_t iar = *(volatile uint32_t *)(gicc_base + 0x00c);
++	uint32_t intid = iar & 0x3ffu;
++
++	if (intid >= 1020u && intid <= 1023u) {
++		return; /* spurious */
++	}
++
++	if (intid == santoni_vtimer_intid) {
++		sleh_interrupt_handler_prologue(state, DBG_INTR_TYPE_TIMER);
++		cdp->cpu_decrementer = -1;
++		rtclock_intr(TRUE);
++		*(volatile uint32_t *)(gicc_base + 0x010) = iar;
++	} else if (intid < 16u) {
++		sleh_interrupt_handler_prologue(state, DBG_INTR_TYPE_IPI);
++		*(volatile uint32_t *)(gicc_base + 0x010) = iar;
++		__asm__ volatile("isb sy");
++		cpu_signal_handler();
++	} else {
++		sleh_interrupt_handler_prologue(state, DBG_INTR_TYPE_OTHER);
++		if (cdp->interrupt_handler) {
++			cdp->interrupt_handler(cdp->interrupt_target,
++			                       cdp->interrupt_refCon,
++			                       cdp->interrupt_nub,
++			                       intid);
++		}
++		*(volatile uint32_t *)(gicc_base + 0x010) = iar;
++	}
++	__asm__ volatile("isb sy");
++#else
+ 	sleh_interrupt_handler_prologue(state, DBG_INTR_TYPE_OTHER);
+ 
+ 	/* Run the registered interrupt handler. */
+@@ -1320,6 +1358,7 @@ sleh_irq(arm_saved_state_t *state)
+ 	                       cdp->interrupt_refCon,
+ 	                       cdp->interrupt_nub,
+ 	                       cdp->interrupt_source);
++#endif /* ARM64_BOARD_CONFIG_SANTONI */
+ 
+ 	/* We use interrupt timing as an entropy source. */
+ 	timestamp = ml_get_timebase();
+diff --git a/pexpert/arm/pe_identify_machine.c b/pexpert/arm/pe_identify_machine.c
+index 63eb892..21b06d7 100644
+--- a/pexpert/arm/pe_identify_machine.c
++++ b/pexpert/arm/pe_identify_machine.c
+@@ -297,6 +297,13 @@ static struct tbd_ops    t8010_funcs = {NULL, NULL, NULL};
+ static struct tbd_ops    t8011_funcs = {NULL, NULL, NULL};
+ #endif /* defined(ARM_BOARD_CLASS_T8011) */
+ 
++#if defined(ARM_BOARD_CLASS_SANTONI)
++static struct tbd_ops    santoni_funcs = {NULL, NULL, NULL};
++uint32_t                 santoni_vtimer_intid = SANTONI_VTIMER_INTID;
++vm_offset_t              gicd_base = 0;
++vm_offset_t              gicc_base = 0;
++#endif /* defined(ARM_BOARD_CLASS_SANTONI) */
++
+ 
+ 
+ 
+@@ -538,6 +545,57 @@ pe_arm_map_interrupt_controller(void)
+ 	if (soc_phys == 0)
+ 		return 0;
+ 
++#if defined(ARM_BOARD_CLASS_SANTONI)
++	/*
++	 * Qualcomm MSM8937 / MSM8940 (santoni) QGIC2: memory-mapped GICD + GICC.
++	 * Configures distributor + CPU interface and enables virtual timer PPI.
++	 */
++	if (DTLookupEntry(NULL, "/arm-io/gic", &entryP) == kSuccess ||
++	    DTLookupEntry(NULL, "/arm-io/interrupt-controller", &entryP) == kSuccess) {
++		void *timer_prop = NULL;
++		uint32_t timer_size = 0;
++		if (DTGetProperty(entryP, "virtual-timer-intid", &timer_prop, &timer_size) == kSuccess &&
++		    timer_size == sizeof(uint32_t)) {
++			santoni_vtimer_intid = *(const uint32_t *)timer_prop;
++		}
++		if (DTGetProperty(entryP, "reg", (void **)&reg_prop, &prop_size) == kSuccess && prop_size >= 32) {
++			uint64_t gicd_off  = ((const uint64_t *)reg_prop)[0];
++			uint64_t gicd_size = ((const uint64_t *)reg_prop)[1];
++			uint64_t gicc_off  = ((const uint64_t *)reg_prop)[2];
++			uint64_t gicc_size = ((const uint64_t *)reg_prop)[3];
++			gicd_base = ml_io_map(soc_phys + gicd_off, gicd_size);
++			gicc_base = ml_io_map(soc_phys + gicc_off, gicc_size);
++			gPicBase = gicd_base;
++			if (gicd_base && gicc_base) {
++				uint32_t typer = *(volatile uint32_t *)(gicd_base + 0x004);
++				uint32_t it_lines = (typer & 0x1f) + 1;
++				for (uint32_t i = 0; i < it_lines; i++) {
++					*(volatile uint32_t *)(gicd_base + 0x080 + (i * 4)) = 0xffffffffu;
++				}
++				for (uint32_t i = 1; i < it_lines; i++) {
++					*(volatile uint32_t *)(gicd_base + 0x180 + (i * 4)) = 0xffffffffu;
++					*(volatile uint32_t *)(gicd_base + 0x280 + (i * 4)) = 0xffffffffu;
++				}
++				for (uint32_t i = 0; i < it_lines * 8; i++) {
++					*(volatile uint32_t *)(gicd_base + 0x400 + (i * 4)) = 0xa0a0a0a0u;
++				}
++				for (uint32_t i = 8; i < it_lines * 8; i++) {
++					*(volatile uint32_t *)(gicd_base + 0x800 + (i * 4)) = 0x01010101u;
++				}
++				*(volatile uint32_t *)(gicd_base + 0x100 + (santoni_vtimer_intid / 32) * 4) =
++				    (1u << (santoni_vtimer_intid % 32));
++				*(volatile uint32_t *)(gicc_base + 0x004) = 0xffu;
++				*(volatile uint32_t *)(gicc_base + 0x008) = 0x00u;
++				*(volatile uint32_t *)(gicc_base + 0x000) = 0x01u;
++				*(volatile uint32_t *)(gicd_base + 0x000) = 0x01u;
++				__asm__ volatile("isb sy");
++				return 1;
++			}
++		}
++	}
++	return 0;
++#endif /* defined(ARM_BOARD_CLASS_SANTONI) */
++
+ 	if (DTFindEntry("interrupt-controller", "master", &entryP) == kSuccess) {
+ 		kprintf("pe_arm_map_interrupt_controller: found interrupt-controller\n");
+ 		DTGetProperty(entryP, "reg", (void **)&reg_prop, &prop_size);
+@@ -659,6 +717,12 @@ pe_arm_init_timer(void *args)
+ 	if (!strcmp(gPESoCDeviceType, "t8011-io")) {
+ 		tbd_funcs = &t8011_funcs;
+ 	} else
++#endif
++#if defined(ARM_BOARD_CLASS_SANTONI)
++	if (!strcmp(gPESoCDeviceType, "sweet-io") ||
++	    !strcmp(gPESoCDeviceType, "santoni-io")) {
++		tbd_funcs = &santoni_funcs;
++	} else
+ #endif
+ 		return 0;
+ 
+diff --git a/pexpert/pexpert/arm/protos.h b/pexpert/pexpert/arm/protos.h
+index 26b7aec..927e8bf 100644
+--- a/pexpert/pexpert/arm/protos.h
++++ b/pexpert/pexpert/arm/protos.h
+@@ -13,6 +13,12 @@ extern uint32_t pe_arm_get_soc_revision(void);
+ extern uint32_t pe_arm_init_interrupts(void *args);
+ extern void pe_arm_init_debug(void *args);
+ 
++#if defined(ARM64_BOARD_CONFIG_SANTONI)
++extern uint32_t santoni_vtimer_intid;
++extern vm_offset_t gicc_base;
++extern vm_offset_t gicd_base;
++#endif
++
+ 
+ #ifdef	PEXPERT_KERNEL_PRIVATE
+ extern void cnputc(char);
