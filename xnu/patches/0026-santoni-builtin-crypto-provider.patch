@@ -1,0 +1,314 @@
+diff --git a/libkern/crypto/register_crypto.c b/libkern/crypto/register_crypto.c
+index 4f08156..5a8088e 100644
+--- a/libkern/crypto/register_crypto.c
++++ b/libkern/crypto/register_crypto.c
+@@ -30,6 +30,302 @@
+ #include <libkern/crypto/register_crypto.h>
+ #include <libkern/crypto/crypto_internal.h>
+ 
++#if defined(ARM64_BOARD_CONFIG_SANTONI)
++#include <corecrypto/ccaes.h>
++#include <corecrypto/ccsha1.h>
++#include <corecrypto/ccsha2.h>
++#include <corecrypto/ccdigest.h>
++#include <corecrypto/cchmac.h>
++#include <corecrypto/ccrng.h>
++#include <string.h>
++
++extern void read_random(void *buffer, unsigned int numBytes);
++extern const struct ccmode_ecb ccaes_ltc_ecb_encrypt_mode;
++
++/* ---- Built-in digest & HMAC wrappers around XNU's in-tree corecrypto ---- */
++
++static void
++santoni_ccdigest_init(const struct ccdigest_info *di, ccdigest_ctx_t ctx)
++{
++	ccdigest_init(di, ctx);
++}
++
++static void
++santoni_ccdigest_update(const struct ccdigest_info *di, ccdigest_ctx_t ctx,
++    unsigned long len, const void *data)
++{
++	ccdigest_update(di, ctx, (size_t)len, data);
++}
++
++static void
++santoni_ccdigest_final(const struct ccdigest_info *di, ccdigest_ctx_t ctx, void *digest)
++{
++	di->final(di, ctx, (unsigned char *)digest);
++}
++
++static void
++santoni_ccdigest(const struct ccdigest_info *di, unsigned long len,
++    const void *data, void *digest)
++{
++	ccdigest_di_decl(di, ctx);
++	ccdigest_init(di, ctx);
++	ccdigest_update(di, ctx, (size_t)len, data);
++	di->final(di, ctx, (unsigned char *)digest);
++	ccdigest_di_clear(di, ctx);
++}
++
++static void
++santoni_cchmac_init(const struct ccdigest_info *di, cchmac_ctx_t ctx,
++    unsigned long key_len, const void *key)
++{
++	cchmac_init(di, ctx, (size_t)key_len, key);
++}
++
++static void
++santoni_cchmac_update(const struct ccdigest_info *di, cchmac_ctx_t ctx,
++    unsigned long data_len, const void *data)
++{
++	cchmac_update(di, ctx, (size_t)data_len, data);
++}
++
++static void
++santoni_cchmac_final(const struct ccdigest_info *di, cchmac_ctx_t ctx,
++    unsigned char *mac)
++{
++	cchmac_final(di, ctx, mac);
++}
++
++static void
++santoni_cchmac(const struct ccdigest_info *di, unsigned long key_len,
++    const void *key, unsigned long data_len, const void *data, unsigned char *mac)
++{
++	cchmac(di, (size_t)key_len, key, (size_t)data_len, data, mac);
++}
++
++/* ---- Built-in RFC 1321 MD5 ccdigest_info ---- */
++
++static const uint32_t santoni_md5_iv[4] = {
++	0x67452301u, 0xefcdab89u, 0x98badcfeu, 0x10325476u
++};
++
++static const uint32_t santoni_md5_k[64] = {
++	0xd76aa478u, 0xe8c7b756u, 0x242070dbu, 0xc1bdceeeu,
++	0xf57c0fafu, 0x4787c62au, 0xa8304613u, 0xfd469501u,
++	0x698098d8u, 0x8b44f7afu, 0xffff5bb1u, 0x895cd7beu,
++	0x6b901122u, 0xfd987193u, 0xa679438eu, 0x49b40821u,
++	0xf61e2562u, 0xc040b340u, 0x265e5a51u, 0xe9b6c7aau,
++	0xd62f105du, 0x02441453u, 0xd8a1e681u, 0xe7d3fbc8u,
++	0x21e1cde6u, 0xc33707d6u, 0xf4d50d87u, 0x455a14edu,
++	0xa9e3e905u, 0xfcefa3f8u, 0x676f02d9u, 0x8d2a4c8au,
++	0xfffa3942u, 0x8771f681u, 0x6d9d6122u, 0xfde5380cu,
++	0xa4beea44u, 0x4bdecfa9u, 0xf6bb4b60u, 0xbebfbc70u,
++	0x289b7ec6u, 0xeaa127fau, 0xd4ef3085u, 0x04881d05u,
++	0xd9d4d039u, 0xe6db99e5u, 0x1fa27cf8u, 0xc4ac5665u,
++	0xf4292244u, 0x432aff97u, 0xab9423a7u, 0xfc93a039u,
++	0x655b59c3u, 0x8f0ccc92u, 0xffeff47du, 0x85845dd1u,
++	0x6fa87e4fu, 0xfe2ce6e0u, 0xa3014314u, 0x4e0811a1u,
++	0xf7537e82u, 0xbd3af235u, 0x2ad7d2bbu, 0xeb86d391u
++};
++
++static const uint8_t santoni_md5_s[64] = {
++	7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
++	5,  9, 14, 20, 5,  9, 14, 20, 5,  9, 14, 20, 5,  9, 14, 20,
++	4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
++	6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21
++};
++
++static void
++santoni_md5_compress(ccdigest_state_t state, size_t nblocks, const void *in)
++{
++	uint32_t *st = ccdigest_u32(state);
++	const uint8_t *p = (const uint8_t *)in;
++	while (nblocks--) {
++		uint32_t m[16];
++		for (unsigned int i = 0; i < 16; i++) {
++			m[i] = (uint32_t)p[i * 4] |
++			    ((uint32_t)p[i * 4 + 1] << 8) |
++			    ((uint32_t)p[i * 4 + 2] << 16) |
++			    ((uint32_t)p[i * 4 + 3] << 24);
++		}
++		uint32_t a = st[0], b = st[1], c = st[2], d = st[3];
++		for (unsigned int i = 0; i < 64; i++) {
++			uint32_t f, g;
++			if (i < 16) {
++				f = (b & c) | ((~b) & d);
++				g = i;
++			} else if (i < 32) {
++				f = (d & b) | ((~d) & c);
++				g = (5u * i + 1u) & 15u;
++			} else if (i < 48) {
++				f = b ^ c ^ d;
++				g = (3u * i + 5u) & 15u;
++			} else {
++				f = c ^ (b | (~d));
++				g = (7u * i) & 15u;
++			}
++			uint32_t tmp = d;
++			d = c;
++			c = b;
++			uint32_t x = a + f + santoni_md5_k[i] + m[g];
++			uint32_t r = santoni_md5_s[i];
++			b = b + ((x << r) | (x >> (32u - r)));
++			a = tmp;
++		}
++		st[0] += a; st[1] += b; st[2] += c; st[3] += d;
++		p += 64;
++	}
++}
++
++static void
++santoni_md5_final(const struct ccdigest_info *di, ccdigest_ctx_t ctx, unsigned char *digest)
++{
++	uint64_t nbits = ccdigest_nbits(di, ctx) + (uint64_t)ccdigest_num(di, ctx) * 8ULL;
++	uint8_t *buf = ccdigest_data(di, ctx);
++	unsigned int num = ccdigest_num(di, ctx);
++	buf[num++] = 0x80u;
++	if (num > 56u) {
++		while (num < 64u) buf[num++] = 0u;
++		di->compress(ccdigest_state(di, ctx), 1, buf);
++		num = 0u;
++	}
++	while (num < 56u) buf[num++] = 0u;
++	for (unsigned int i = 0; i < 8u; i++) {
++		buf[56u + i] = (uint8_t)(nbits >> (i * 8u));
++	}
++	di->compress(ccdigest_state(di, ctx), 1, buf);
++	uint32_t *st = ccdigest_state_u32(di, ctx);
++	for (unsigned int i = 0; i < 4u; i++) {
++		digest[i * 4 + 0] = (uint8_t)(st[i]);
++		digest[i * 4 + 1] = (uint8_t)(st[i] >> 8);
++		digest[i * 4 + 2] = (uint8_t)(st[i] >> 16);
++		digest[i * 4 + 3] = (uint8_t)(st[i] >> 24);
++	}
++}
++
++static const struct ccdigest_info santoni_md5_di = {
++	.output_size = 16,
++	.state_size = 16,
++	.block_size = 64,
++	.oid_size = 0,
++	.oid = NULL,
++	.initial_state = santoni_md5_iv,
++	.compress = santoni_md5_compress,
++	.final = santoni_md5_final,
++};
++
++/* ---- Compact AES-CBC encrypt wrapper around built-in ccaes_ltc_ecb_encrypt_mode ---- */
++
++struct santoni_aes_ctx {
++	uint8_t key[32];
++	size_t key_len;
++};
++
++static int
++santoni_aes_cbc_init(const struct ccmode_cbc *cbc __unused, cccbc_ctx *ctx,
++    size_t key_len, const void *key)
++{
++	struct santoni_aes_ctx *sc = (struct santoni_aes_ctx *)ctx;
++	if (key_len > 32) {
++		key_len /= 8;
++	}
++	if (key_len != 16 && key_len != 24 && key_len != 32) {
++		key_len = 16;
++	}
++	memcpy(sc->key, key, key_len);
++	sc->key_len = key_len;
++	return 0;
++}
++
++static int
++santoni_aes_cbc_encrypt(const cccbc_ctx *ctx, cccbc_iv *iv,
++    size_t nblocks, const void *in, void *out)
++{
++	const struct santoni_aes_ctx *sc = (const struct santoni_aes_ctx *)ctx;
++	uint64_t ks_buf[64] __attribute__((aligned(16)));
++	ccaes_ltc_ecb_encrypt_mode.init(&ccaes_ltc_ecb_encrypt_mode,
++	    (ccecb_ctx *)ks_buf, sc->key_len, sc->key);
++	const uint8_t *pin = (const uint8_t *)in;
++	uint8_t *pout = (uint8_t *)out;
++	uint8_t *piv = (uint8_t *)iv;
++	uint8_t block[16];
++	while (nblocks--) {
++		if (piv) {
++			for (unsigned int i = 0; i < 16; i++) {
++				block[i] = pin[i] ^ piv[i];
++			}
++		} else {
++			memcpy(block, pin, 16);
++		}
++		ccaes_ltc_ecb_encrypt_mode.ecb((const ccecb_ctx *)ks_buf, 1, block, pout);
++		if (piv) {
++			memcpy(piv, pout, 16);
++		}
++		pin += 16;
++		pout += 16;
++	}
++	memset(ks_buf, 0, sizeof(ks_buf));
++	return 0;
++}
++
++static const struct ccmode_cbc santoni_aes_cbc_encrypt_mode = {
++	.size = sizeof(struct santoni_aes_ctx),
++	.block_size = CCAES_BLOCK_SIZE,
++	.init = santoni_aes_cbc_init,
++	.cbc = santoni_aes_cbc_encrypt,
++	.custom = NULL,
++};
++
++/* ---- ccrng backed by XNU's built-in read_random() ---- */
++
++static int
++santoni_ccrng_generate(struct ccrng_state *rng __unused, size_t outlen, void *out)
++{
++	read_random(out, (unsigned int)outlen);
++	return 0;
++}
++
++static struct ccrng_state santoni_ccrng_state = {
++	.generate = santoni_ccrng_generate,
++};
++
++static struct ccrng_state *
++santoni_ccrng(int *error)
++{
++	if (error) {
++		*error = 0;
++	}
++	return &santoni_ccrng_state;
++}
++
++static struct crypto_functions santoni_crypto_funcs = {
++	.ccdigest_init_fn = santoni_ccdigest_init,
++	.ccdigest_update_fn = santoni_ccdigest_update,
++	.ccdigest_final_fn = santoni_ccdigest_final,
++	.ccdigest_fn = santoni_ccdigest,
++	.ccmd5_di = &santoni_md5_di,
++	.ccsha1_di = &ccsha1_eay_di,
++	.ccsha256_di = &ccsha256_ltc_di,
++	.cchmac_init_fn = santoni_cchmac_init,
++	.cchmac_update_fn = santoni_cchmac_update,
++	.cchmac_final_fn = santoni_cchmac_final,
++	.cchmac_fn = santoni_cchmac,
++	.ccaes_ecb_encrypt = &ccaes_ltc_ecb_encrypt_mode,
++	.ccaes_cbc_encrypt = &santoni_aes_cbc_encrypt_mode,
++	.ccrng_fn = santoni_ccrng,
++};
++
++crypto_functions_t g_crypto_funcs = &santoni_crypto_funcs;
++
++int register_crypto_functions(const crypto_functions_t funcs)
++{
++	if (g_crypto_funcs && g_crypto_funcs != &santoni_crypto_funcs)
++		return -1;
++
++	g_crypto_funcs = funcs;
++
++	return 0;
++}
++#else
+ crypto_functions_t g_crypto_funcs = NULL;
+ 
+ int register_crypto_functions(const crypto_functions_t funcs)
+@@ -41,5 +337,6 @@ int register_crypto_functions(const crypto_functions_t funcs)
+ 	
+ 	return 0;
+ }
++#endif
+ 
+ 
