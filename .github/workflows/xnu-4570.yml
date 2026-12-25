@@ -136,20 +136,7 @@ jobs:
           done
           if [ -f out/artifacts/mach.development.santoni.unstripped ]; then
             echo "Auditing Cortex-A53 ARMv8.0-A ISA safety (zero LSE/PAC/PAN/Apple-S3)..."
-            python3 - out/artifacts/mach.development.santoni.unstripped <<'PY'
-import re, subprocess, sys
-dis = subprocess.check_output(["otool", "-tv", sys.argv[1]], text=True)
-bad_isa = re.compile(r"\t(ldadd|stadd|ldclr|stclr|ldset|stset|ldeor|steor|swp|cas|casa|casl|casal|ldapr|paci|auti|retab|braa|blraa|xpac)[a-z0-9]*\b")
-bad_pan = re.compile(r"\tmsr\s+pan\b", re.I)
-bad_s3 = re.compile(r"\t(mrs|msr)\s+.*s3_", re.I)
-isa_n = pan_n = s3_n = 0
-for line in dis.splitlines():
-    if bad_isa.search(line): isa_n += 1
-    if bad_pan.search(line): pan_n += 1
-    if bad_s3.search(line): s3_n += 1
-print(f"ISA audit: LSE/PAC/LDAPR={isa_n}, PAN={pan_n}, Apple_S3={s3_n}")
-assert isa_n == 0 and pan_n == 0 and s3_n == 0, f"Unsafe instructions found: isa={isa_n} pan={pan_n} s3={s3_n}"
-PY
+            python3 tools/audit_kernel_a53.py out/artifacts/mach.development.santoni.unstripped
           fi
           python3 tools/mkadt.py out/artifacts/santoni-ios10.adt --native
           python3 tools/mkadt.py out/artifacts/santoni-ios10-qemu.adt --qemu --native
