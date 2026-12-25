@@ -1,0 +1,233 @@
+diff --git a/EXTERNAL_HEADERS/os/firehose_buffer_private.h b/EXTERNAL_HEADERS/os/firehose_buffer_private.h
+index 9f16736..c36e5e3 100644
+--- a/EXTERNAL_HEADERS/os/firehose_buffer_private.h
++++ b/EXTERNAL_HEADERS/os/firehose_buffer_private.h
+@@ -11,10 +11,18 @@
+ #include <firehose/firehose_types_private.h>
+ #include <firehose/chunk_private.h>
+ #include <firehose/tracepoint_private.h>
+-#include <os/firehose.h>
++
++#ifndef FIREHOSE_BUFFER_KERNEL_CHUNK_COUNT
++#define FIREHOSE_BUFFER_KERNEL_CHUNK_COUNT 16
++#endif
+ 
+ __BEGIN_DECLS
+ 
++void __firehose_buffer_push_to_logd(firehose_buffer_t fb, bool for_io);
++void __firehose_allocate(vm_offset_t *addr, vm_size_t size);
++extern void __firehose_critical_region_enter(void);
++extern void __firehose_critical_region_leave(void);
++
+ firehose_buffer_t
+ __firehose_buffer_create(size_t *size);
+ 
+diff --git a/bsd/dev/santoni_sdhci.c b/bsd/dev/santoni_sdhci.c
+index aa3f6ad..5d6e94d 100644
+--- a/bsd/dev/santoni_sdhci.c
++++ b/bsd/dev/santoni_sdhci.c
+@@ -322,8 +322,8 @@ static struct {
+ 	bool ready;
+ } se;
+ 
+-static LCK_GRP_DECLARE(santoni_sdhci_grp, "santoni_sdhci");
+-static LCK_MTX_DECLARE(santoni_sdhci_lock, &santoni_sdhci_grp);
++static lck_grp_t *santoni_sdhci_grp;
++static lck_mtx_t *santoni_sdhci_lock;
+ 
+ static inline uint32_t
+ hc_rd(uint32_t off)
+@@ -2304,9 +2304,9 @@ santoni_sdhci_write_log_blocks(uint64_t lba, uint32_t count, const void *buf)
+ 	 * as 0143 used to) let a console flush overwrite a mounted-root write
+ 	 * in flight. The ring is read here, under the same lock as the PIO.
+ 	 */
+-	lck_mtx_lock(&santoni_sdhci_lock);
++	lck_mtx_lock(santoni_sdhci_lock);
+ 	error = sdhci_write_pio((uint32_t)lba, count, buf);
+-	lck_mtx_unlock(&santoni_sdhci_lock);
++	lck_mtx_unlock(santoni_sdhci_lock);
+ 	return error;
+ }
+ 
+@@ -2401,23 +2401,23 @@ santoni_sdhci_strategy(buf_t bp)
+ 		 * strategy() and deadlocks on this non-recursive lock.
+ 		 */
+ 		if (rd) {
+-			lck_mtx_lock(&santoni_sdhci_lock);
++			lck_mtx_lock(santoni_sdhci_lock);
+ 			error = santoni_sdhci_read_blocks(se.first_block + lba,
+ 			    blocks, bounce);
+ 			if (!error && !user) {
+ 				memcpy(vaddr + done, bounce + skip, want);
+ 			}
+-			lck_mtx_unlock(&santoni_sdhci_lock);
++			lck_mtx_unlock(santoni_sdhci_lock);
+ 			if (!error && user) {
+ 				error = copyout(bounce + skip,
+ 				    (user_addr_t)(vaddr + done), want);
+ 			}
+ 		} else if (user) {
+ 			if (partial) {
+-				lck_mtx_lock(&santoni_sdhci_lock);
++				lck_mtx_lock(santoni_sdhci_lock);
+ 				error = santoni_sdhci_read_blocks(se.first_block + lba,
+ 				    blocks, bounce);
+-				lck_mtx_unlock(&santoni_sdhci_lock);
++				lck_mtx_unlock(santoni_sdhci_lock);
+ 				if (error) {
+ 					break;
+ 				}
+@@ -2425,13 +2425,13 @@ santoni_sdhci_strategy(buf_t bp)
+ 			error = copyin((user_addr_t)(vaddr + done),
+ 			    bounce + skip, want);
+ 			if (!error) {
+-				lck_mtx_lock(&santoni_sdhci_lock);
++				lck_mtx_lock(santoni_sdhci_lock);
+ 				error = santoni_sdhci_write_blocks(
+ 				    se.first_block + lba, blocks, bounce);
+-				lck_mtx_unlock(&santoni_sdhci_lock);
++				lck_mtx_unlock(santoni_sdhci_lock);
+ 			}
+ 		} else {
+-			lck_mtx_lock(&santoni_sdhci_lock);
++			lck_mtx_lock(santoni_sdhci_lock);
+ 			if (partial) {
+ 				error = santoni_sdhci_read_blocks(se.first_block + lba,
+ 				    blocks, bounce);
+@@ -2441,7 +2441,7 @@ santoni_sdhci_strategy(buf_t bp)
+ 				error = santoni_sdhci_write_blocks(
+ 				    se.first_block + lba, blocks, bounce);
+ 			}
+-			lck_mtx_unlock(&santoni_sdhci_lock);
++			lck_mtx_unlock(santoni_sdhci_lock);
+ 		}
+ 		if (error) {
+ 			break;
+@@ -2577,7 +2577,7 @@ santoni_sdhci_uio(struct uio *uio, bool rd)
+ 	bsize = (vm_size_t)MIN((uint64_t)uio_resid(uio) + SDHCI_BLOCK,
+ 	    (uint64_t)BOUNCE_SIZE);
+ 	bsize = roundup(bsize, SDHCI_BLOCK);
+-	if (kmem_alloc(kernel_map, &bounce, bsize, KMA_DATA,
++	if (kmem_alloc(kernel_map, &bounce, bsize,
+ 	    VM_KERN_MEMORY_BSD) != KERN_SUCCESS) {
+ 		return ENOMEM;
+ 	}
+@@ -2598,10 +2598,10 @@ santoni_sdhci_uio(struct uio *uio, bool rd)
+ 		blocks = (skip + want + SDHCI_BLOCK - 1) / SDHCI_BLOCK;
+ 
+ 		if (rd) {
+-			lck_mtx_lock(&santoni_sdhci_lock);
++			lck_mtx_lock(santoni_sdhci_lock);
+ 			error = santoni_sdhci_read_blocks(se.first_block +
+ 			    pos / SDHCI_BLOCK, blocks, buf);
+-			lck_mtx_unlock(&santoni_sdhci_lock);
++			lck_mtx_unlock(santoni_sdhci_lock);
+ 			if (error) {
+ 				break;
+ 			}
+@@ -2612,10 +2612,10 @@ santoni_sdhci_uio(struct uio *uio, bool rd)
+ 				break;
+ 			}
+ 			if (skip || (want % SDHCI_BLOCK)) {
+-				lck_mtx_lock(&santoni_sdhci_lock);
++				lck_mtx_lock(santoni_sdhci_lock);
+ 				error = santoni_sdhci_read_blocks(se.first_block +
+ 				    pos / SDHCI_BLOCK, blocks, buf);
+-				lck_mtx_unlock(&santoni_sdhci_lock);
++				lck_mtx_unlock(santoni_sdhci_lock);
+ 				if (error) {
+ 					break;
+ 				}
+@@ -2624,10 +2624,10 @@ santoni_sdhci_uio(struct uio *uio, bool rd)
+ 			if (error) {
+ 				break;
+ 			}
+-			lck_mtx_lock(&santoni_sdhci_lock);
++			lck_mtx_lock(santoni_sdhci_lock);
+ 			error = santoni_sdhci_write_blocks(se.first_block +
+ 			    pos / SDHCI_BLOCK, blocks, buf);
+-			lck_mtx_unlock(&santoni_sdhci_lock);
++			lck_mtx_unlock(santoni_sdhci_lock);
+ 		}
+ 		if (error) {
+ 			break;
+@@ -2718,18 +2718,22 @@ santoni_sdhci_init(void)
+ 		return ENXIO;
+ 	}
+ 	if (kmem_alloc_contig(kernel_map, &se.dma, BOUNCE_SIZE, PAGE_MASK, 0, 0,
+-	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) !=
++	    KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) !=
+ 	    KERN_SUCCESS) {
+ 		printf("SANTONI SDHCI: no contiguous bounce buffer\n");
+ 		return ENOMEM;
+ 	}
++	if (santoni_sdhci_grp == NULL) {
++		santoni_sdhci_grp = lck_grp_alloc_init("santoni_sdhci", LCK_GRP_ATTR_NULL);
++		santoni_sdhci_lock = lck_mtx_alloc_init(santoni_sdhci_grp, LCK_ATTR_NULL);
++	}
+ 	ppnum_t pn = pmap_find_phys(kernel_pmap, (addr64_t)se.dma);
+ 	if (!pn) {
+ 		return ENOMEM;
+ 	}
+ 	se.dma_pa = ptoa_64(pn);
+ 
+-	lck_mtx_lock(&santoni_sdhci_lock);
++	lck_mtx_lock(santoni_sdhci_lock);
+ 	error = sdhci_take_over();
+ 	if (!error) {
+ 		error = sdhci_verify_highspeed_bus(se.sec_count);
+@@ -2737,7 +2741,7 @@ santoni_sdhci_init(void)
+ 	if (!error) {
+ 		error = santoni_sdhci_find_partition(se.part);
+ 	}
+-	lck_mtx_unlock(&santoni_sdhci_lock);
++	lck_mtx_unlock(santoni_sdhci_lock);
+ 	if (error) {
+ 		return error;
+ 	}
+diff --git a/osfmk/arm64/caches_asm.s b/osfmk/arm64/caches_asm.s
+index 463d390..24b2869 100644
+--- a/osfmk/arm64/caches_asm.s
++++ b/osfmk/arm64/caches_asm.s
+@@ -129,6 +129,8 @@ L_cpcd_l2dcacheline:
+ LEXT(CleanPoU_Dcache)
+ #if defined(APPLE_ARM64_ARCH_FAMILY)
+ 	/* "Fully Coherent." */
++#elif defined(SANTONI)
++	b		EXT(CleanPoC_Dcache)
+ #else /* !defined(APPLE_ARM64_ARCH_FAMILY) */
+ #error CleanPoU_Dcache needs an implementation
+ #endif /* defined(APPLE_ARM64_ARCH_FAMILY) */
+diff --git a/osfmk/conf/Makefile.template b/osfmk/conf/Makefile.template
+index b1f41bb..ced5c8f 100644
+--- a/osfmk/conf/Makefile.template
++++ b/osfmk/conf/Makefile.template
+@@ -187,7 +187,7 @@ genassym.o: $(SOURCE_DIR)/$(COMPONENT)/$(GENASSYM_LOCATION)/genassym.c
+ 	$(_v)${GENASSYM_KCC} ${CFLAGS} ${CFLAGS_NOLTO_FLAG} -MD -S -o ${@} ${INCFLAGS} $<
+ 
+ assym.s: genassym.o
+-	$(_v)sed -e '/^[[:space:]]*DEFINITION__define__/!d;{N;s/\n//;}' -e 's/^[[:space:]]*DEFINITION__define__\([^:]*\):.*ascii.*\"[\$$]*\([-0-9\#]*\)\".*$$/#define \1 \2/' -e 'p'  -e 's/#//2' -e 's/^[[:space:]]*#define \([A-Za-z0-9_]*\)[[:space:]]*[\$$#]*\([-0-9]*\).*$$/#define \1_NUM \2/' genassym.o > $@
++	$(_v)python3 -c 'import re,sys; txt=open(sys.argv[1]).read(); [print("#define %s %s\n#define %s_NUM %s"%(m.group(1),m.group(2),m.group(1),m.group(2).lstrip("#$$"))) for m in re.finditer(r"DEFINITION__define__([A-Za-z0-9_]+):\s*\.ascii\s+\"([#$$]*-?[0-9]+)\"", txt)]' genassym.o > $@
+ 
+ ${SOBJS}: assym.s
+ 
+diff --git a/san/conf/Makefile.arm64 b/san/conf/Makefile.arm64
+new file mode 100644
+index 0000000..3e0ea48
+--- /dev/null
++++ b/san/conf/Makefile.arm64
+@@ -0,0 +1,7 @@
++######################################################################
++#BEGIN	Machine dependent Makefile fragment for arm64
++######################################################################
++
++######################################################################
++#END	Machine dependent Makefile fragment for arm64
++######################################################################
+diff --git a/san/conf/files.arm64 b/san/conf/files.arm64
+new file mode 100644
+index 0000000..e6d8489
+--- /dev/null
++++ b/san/conf/files.arm64
+@@ -0,0 +1 @@
++# ARM64 san configuration file list
