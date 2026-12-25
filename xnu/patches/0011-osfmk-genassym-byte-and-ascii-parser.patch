@@ -1,0 +1,51 @@
+diff --git a/osfmk/conf/Makefile.template b/osfmk/conf/Makefile.template
+index ced5c8f..bae146e 100644
+--- a/osfmk/conf/Makefile.template
++++ b/osfmk/conf/Makefile.template
+@@ -187,7 +187,7 @@ genassym.o: $(SOURCE_DIR)/$(COMPONENT)/$(GENASSYM_LOCATION)/genassym.c
+ 	$(_v)${GENASSYM_KCC} ${CFLAGS} ${CFLAGS_NOLTO_FLAG} -MD -S -o ${@} ${INCFLAGS} $<
+ 
+ assym.s: genassym.o
+-	$(_v)python3 -c 'import re,sys; txt=open(sys.argv[1]).read(); [print("#define %s %s\n#define %s_NUM %s"%(m.group(1),m.group(2),m.group(1),m.group(2).lstrip("#$$"))) for m in re.finditer(r"DEFINITION__define__([A-Za-z0-9_]+):\s*\.ascii\s+\"([#$$]*-?[0-9]+)\"", txt)]' genassym.o > $@
++	$(_v)python3 $(SOURCE_DIR)/osfmk/conf/genassym.py genassym.o > $@
+ 
+ ${SOBJS}: assym.s
+ 
+diff --git a/osfmk/conf/genassym.py b/osfmk/conf/genassym.py
+new file mode 100644
+index 0000000..87a45ca
+--- /dev/null
++++ b/osfmk/conf/genassym.py
+@@ -0,0 +1,32 @@
++#!/usr/bin/env python3
++"""Parse Clang/LLVM genassym.o assembly output into assym.s #define lines.
++
++Handles both multi-byte `.ascii "123"` / `.ascii "#-1"` directives and
++single-character `.byte 48` directives emitted by modern Clang/LLVM.
++"""
++import re
++import sys
++
++PAT = re.compile(
++    r'DEFINITION__define__([A-Za-z0-9_]+):\s*'
++    r'(?:\.ascii\s+"([#$]*-?[0-9]+)"|\.byte\s+([0-9]+))'
++)
++
++
++def main():
++    txt = open(sys.argv[1], "r", encoding="utf-8", errors="replace").read()
++    count = 0
++    for m in PAT.finditer(txt):
++        name = m.group(1)
++        val = m.group(2) if m.group(2) is not None else chr(int(m.group(3)))
++        num = val.lstrip("#$")
++        print(f"#define {name} {val}")
++        print(f"#define {name}_NUM {num}")
++        count += 1
++    if count == 0:
++        sys.stderr.write("genassym.py: error: matched 0 symbols in " + sys.argv[1] + "\n")
++        sys.exit(1)
++
++
++if __name__ == "__main__":
++    main()
