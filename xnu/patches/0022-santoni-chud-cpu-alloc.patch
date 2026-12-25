@@ -1,0 +1,27 @@
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+index 5b64d82..5f2b035 100644
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -2048,10 +2048,20 @@ ex_cb_action_t ex_cb_invoke(
+ 
+ #if defined(ARM64_BOARD_CONFIG_SANTONI)
+ /* CHUD/kperf stubs for open-source xnu-4570.1.46 Santoni builds */
++static uintptr_t santoni_chud_data[MAX_CPUS][4];
++static SInt32 santoni_chud_next = 0;
++
+ void *
+-chudxnu_cpu_alloc(boolean_t boot_processor __unused)
++chudxnu_cpu_alloc(boolean_t boot_processor)
+ {
+-	return NULL;
++	if (boot_processor) {
++		return &santoni_chud_data[0][0];
++	}
++	int idx = OSIncrementAtomic(&santoni_chud_next) + 1;
++	if (idx < 0 || idx >= MAX_CPUS) {
++		idx = 0;
++	}
++	return &santoni_chud_data[idx][0];
+ }
+ 
+ void
