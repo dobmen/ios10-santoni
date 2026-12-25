@@ -1,0 +1,94 @@
+diff --git a/bsd/dev/santoni_sdhci.c b/bsd/dev/santoni_sdhci.c
+index 5d6e94d..1e42dec 100644
+--- a/bsd/dev/santoni_sdhci.c
++++ b/bsd/dev/santoni_sdhci.c
+@@ -2718,11 +2718,12 @@ santoni_sdhci_init(void)
+ 		return ENXIO;
+ 	}
+ 	if (kmem_alloc_contig(kernel_map, &se.dma, BOUNCE_SIZE, PAGE_MASK, 0, 0,
+-	    KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) !=
++	    KMA_KOBJECT, VM_KERN_MEMORY_IOKIT) !=
+ 	    KERN_SUCCESS) {
+ 		printf("SANTONI SDHCI: no contiguous bounce buffer\n");
+ 		return ENOMEM;
+ 	}
++	bzero((void *)se.dma, BOUNCE_SIZE);
+ 	if (santoni_sdhci_grp == NULL) {
+ 		santoni_sdhci_grp = lck_grp_alloc_init("santoni_sdhci", LCK_GRP_ATTR_NULL);
+ 		santoni_sdhci_lock = lck_mtx_alloc_init(santoni_sdhci_grp, LCK_ATTR_NULL);
+diff --git a/osfmk/arm/pmap.c b/osfmk/arm/pmap.c
+index 327ac9b..d6daec8 100644
+--- a/osfmk/arm/pmap.c
++++ b/osfmk/arm/pmap.c
+@@ -8987,38 +8987,39 @@ vm_map_offset_t pmap_max_offset(
+ 	vm_map_offset_t	max_offset_ret = 0;
+ 
+ #if defined(__arm64__)
+-	assert (is64);
+-	vm_map_offset_t min_max_offset = SHARED_REGION_BASE_ARM64 + SHARED_REGION_SIZE_ARM64 + 0x20000000; // end of shared region + 512MB for various purposes
+-	if (option == ARM_PMAP_MAX_OFFSET_DEFAULT) {
+-		max_offset_ret = arm64_pmap_max_offset_default;
+-	} else if (option == ARM_PMAP_MAX_OFFSET_MIN) {
+-		max_offset_ret = min_max_offset;
+-	} else if (option == ARM_PMAP_MAX_OFFSET_MAX) {
+-		max_offset_ret = MACH_VM_MAX_ADDRESS;
+-	} else if (option == ARM_PMAP_MAX_OFFSET_DEVICE) {
+-		if (arm64_pmap_max_offset_default) {
++	if (is64) {
++		vm_map_offset_t min_max_offset = SHARED_REGION_BASE_ARM64 + SHARED_REGION_SIZE_ARM64 + 0x20000000; // end of shared region + 512MB for various purposes
++		if (option == ARM_PMAP_MAX_OFFSET_DEFAULT) {
+ 			max_offset_ret = arm64_pmap_max_offset_default;
+-		} else if (max_mem > 0xC0000000) {
+-			max_offset_ret = 0x0000000318000000ULL;     // Max offset is 12.375GB for devices with > 3GB of memory
+-		} else if (max_mem > 0x40000000) {
+-			max_offset_ret = 0x0000000218000000ULL;     // Max offset is 8.375GB for devices with > 1GB and <= 3GB of memory
+-		} else {
++		} else if (option == ARM_PMAP_MAX_OFFSET_MIN) {
+ 			max_offset_ret = min_max_offset;
++		} else if (option == ARM_PMAP_MAX_OFFSET_MAX) {
++			max_offset_ret = MACH_VM_MAX_ADDRESS;
++		} else if (option == ARM_PMAP_MAX_OFFSET_DEVICE) {
++			if (arm64_pmap_max_offset_default) {
++				max_offset_ret = arm64_pmap_max_offset_default;
++			} else if (max_mem > 0xC0000000) {
++				max_offset_ret = 0x0000000318000000ULL;     // Max offset is 12.375GB for devices with > 3GB of memory
++			} else if (max_mem > 0x40000000) {
++				max_offset_ret = 0x0000000218000000ULL;     // Max offset is 8.375GB for devices with > 1GB and <= 3GB of memory
++			} else {
++				max_offset_ret = min_max_offset;
++			}
++		} else if (option == ARM_PMAP_MAX_OFFSET_JUMBO) {
++			max_offset_ret = 0x0000000518000000ULL;     // Max offset is 20.375GB for pmaps with special "jumbo" blessing
++		} else {
++			panic("pmap_max_offset illegal option 0x%x\n", option);
+ 		}
+-	} else if (option == ARM_PMAP_MAX_OFFSET_JUMBO) {
+-		max_offset_ret = 0x0000000518000000ULL;     // Max offset is 20.375GB for pmaps with special "jumbo" blessing
+-	} else {
+-		panic("pmap_max_offset illegal option 0x%x\n", option);
+-	}
+ 
+-	assert(max_offset_ret >= min_max_offset);
+-	return max_offset_ret;
+-#else
++		assert(max_offset_ret >= min_max_offset);
++		return max_offset_ret;
++	}
++#endif
+ 	if (option == ARM_PMAP_MAX_OFFSET_DEFAULT) {
+ 		max_offset_ret = arm_pmap_max_offset_default;
+ 	} else if (option == ARM_PMAP_MAX_OFFSET_MIN) {
+ 		max_offset_ret = 0x66000000;
+-	} else if (option == ARM_PMAP_MAX_OFFSET_MAX) {
++	} else if (option == ARM_PMAP_MAX_OFFSET_MAX || option == ARM_PMAP_MAX_OFFSET_JUMBO) {
+ 		max_offset_ret = VM_MAX_ADDRESS;
+ 	} else if (option == ARM_PMAP_MAX_OFFSET_DEVICE) {
+ 		if (arm_pmap_max_offset_default) {
+@@ -9033,7 +9034,6 @@ vm_map_offset_t pmap_max_offset(
+ 	}
+ 
+ 	return max_offset_ret;
+-#endif
+ }
+ 
+ #if CONFIG_DTRACE
