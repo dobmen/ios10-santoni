@@ -87,7 +87,7 @@ jobs:
       - name: Build XNU 4570.1.46 (ARM64 / SANTONI)
         env:
           KERNEL_CONFIG: ${{ inputs.kernel_config || 'DEVELOPMENT' }}
-          KEEP_GOING: ${{ inputs.keep_going != false && '-k' || '' }}
+          KEEP_GOING: ${{ inputs.keep_going == false && '' || '-k' }}
         run: |
           set -o pipefail
           SDK_PATH=$(xcrun --sdk iphoneos --show-sdk-path)
@@ -105,6 +105,10 @@ jobs:
             DO_CTFCONVERT=0 \
             DO_CTFMERGE=0 \
             DO_CTFMACHO=0 \
+            CTFCONVERT=/usr/bin/true \
+            CTFMERGE=/usr/bin/true \
+            CTFINSERT=/usr/bin/true \
+            EMBEDDED_DEVICE_MAP=/usr/bin/true \
             LDFLAGS_KERNEL_SDK="" \
             2>&1 | tee out/build.log
 
