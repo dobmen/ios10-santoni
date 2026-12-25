@@ -399,7 +399,7 @@ index 6e0d5ed..3cf422a 100644
  		flush_dcache((vm_offset_t)cpu_data_ptr, sizeof(cpu_data_t), FALSE);
 +#if defined(ARM64_BOARD_CONFIG_SANTONI)
 +		flush_dcache((vm_offset_t)&ResetHandlerData, sizeof(ResetHandlerData), FALSE);
-+		flush_dcache((vm_offset_t)&const_boot_args, sizeof(const_boot_args), FALSE);
++		flush_dcache((vm_offset_t)BootArgs, sizeof(*BootArgs), FALSE);
 +#endif
  		(void) PE_cpu_start(cpu_data_ptr->cpu_id, (vm_offset_t)NULL, (vm_offset_t)NULL);
  	}
