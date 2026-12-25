@@ -10,6 +10,11 @@ on:
         description: Pass -k to make to collect all compile errors in one CI run
         type: boolean
         default: true
+      macos_runner:
+        description: GitHub-hosted macOS runner label
+        type: choice
+        options: ["macos-15-intel", "macos-15", "macos-latest"]
+        default: "macos-15-intel"
   push:
     branches: [main]
     paths:
@@ -59,7 +64,7 @@ jobs:
 
   build-xnu-4570-macos:
     needs: verify-shim-and-patches
-    runs-on: macos-15
+    runs-on: ${{ inputs.macos_runner || 'macos-15-intel' }}
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
