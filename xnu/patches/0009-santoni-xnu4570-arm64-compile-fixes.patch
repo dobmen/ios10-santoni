@@ -1,0 +1,317 @@
+diff --git a/EXTERNAL_HEADERS/os/firehose_buffer_private.h b/EXTERNAL_HEADERS/os/firehose_buffer_private.h
+new file mode 100644
+index 0000000..9f16736
+--- /dev/null
++++ b/EXTERNAL_HEADERS/os/firehose_buffer_private.h
+@@ -0,0 +1,35 @@
++/*
++ * Minimal open-source firehose buffer interface for xnu-4570.1.46 without
++ * Apple's private libfirehose_kernel SDK headers.
++ */
++#ifndef __OS_FIREHOSE_BUFFER_PRIVATE__
++#define __OS_FIREHOSE_BUFFER_PRIVATE__
++
++#include <stdint.h>
++#include <stdbool.h>
++#include <stddef.h>
++#include <firehose/firehose_types_private.h>
++#include <firehose/chunk_private.h>
++#include <firehose/tracepoint_private.h>
++#include <os/firehose.h>
++
++__BEGIN_DECLS
++
++firehose_buffer_t
++__firehose_buffer_create(size_t *size);
++
++void
++__firehose_merge_updates(firehose_push_reply_t update);
++
++firehose_tracepoint_t
++__firehose_buffer_tracepoint_reserve(uint64_t stamp,
++    firehose_stream_t stream, uint16_t pubsize, uint16_t privsize,
++    uint8_t **privptr);
++
++void
++__firehose_buffer_tracepoint_flush(firehose_tracepoint_t ft,
++    firehose_tracepoint_id_u ftid);
++
++__END_DECLS
++
++#endif /* __OS_FIREHOSE_BUFFER_PRIVATE__ */
+diff --git a/bsd/dev/santoni_sdhci.c b/bsd/dev/santoni_sdhci.c
+index e26c440..aa3f6ad 100644
+--- a/bsd/dev/santoni_sdhci.c
++++ b/bsd/dev/santoni_sdhci.c
+@@ -45,7 +45,6 @@
+ #include <sys/proc.h>
+ #include <sys/uio.h>
+ #include <mach/vm_param.h>
+-#include <libkern/copyio.h>
+ #include <miscfs/devfs/devfs.h>
+ #include <kern/locks.h>
+ #include <kern/clock.h>
+diff --git a/config/MASTER.arm64.santoni b/config/MASTER.arm64.santoni
+index a79478c..df7e652 100644
+--- a/config/MASTER.arm64.santoni
++++ b/config/MASTER.arm64.santoni
+@@ -9,8 +9,8 @@
+ #
+ #  KERNEL_BASE =    [ arm64 xsmall config_embedded config_requires_u32_munging ]
+ #  KERNEL_RELEASE = [ KERNEL_BASE ]
+-#  KERNEL_DEV =     [ KERNEL_BASE development mach_assert config_xnupost proc_ref_debug os_reason_debug ]
+-#  KERNEL_DEBUG =   [ KERNEL_BASE debug mach_assert config_xnupost config_ltable_stats config_ltable_debug config_waitq_stats config_waitq_debug ]
++#  KERNEL_DEV =     [ KERNEL_BASE development mach_assert proc_ref_debug os_reason_debug ]
++#  KERNEL_DEBUG =   [ KERNEL_BASE debug mach_assert config_ltable_stats config_ltable_debug config_waitq_stats config_waitq_debug ]
+ #  BSD_BASE =       [ mach_bsd config_workqueue psynch config_proc_uuid_policy config_personas ]
+ #  BSD_RELEASE =    [ BSD_BASE no_printf_str no_kprintf_str ]
+ #  BSD_DEV =        [ BSD_BASE config_imageboot config_coredump config_vnguard ]
+@@ -67,6 +67,7 @@ options		COUNT_SYSCALLS		# count bsd system calls 	# <countcalls>
+ options		TRASH_VFP_ON_SAVE	# <debug,trash_vfp>
+ options		ALTERNATE_DEBUGGER	# <alternate_debugger>
+ 
++options		CONFIG_EMBEDDED		# <config_embedded>
+ options		CONFIG_VNODES=1024		# <xsmall>
+ options		CONFIG_FREEZE_SUSPENDED_MIN=4	# <xsmall>
+ options		CONFIG_MACH_APPROXIMATE_TIME
+diff --git a/libkern/conf/files.arm64 b/libkern/conf/files.arm64
+new file mode 100644
+index 0000000..80962c6
+--- /dev/null
++++ b/libkern/conf/files.arm64
+@@ -0,0 +1 @@
++# ARM64 libkern configuration file list (open-source xnu-4570.1.46 bring-up)
+diff --git a/libkern/os/log.c b/libkern/os/log.c
+index a019b7b..55abc4e 100644
+--- a/libkern/os/log.c
++++ b/libkern/os/log.c
+@@ -604,3 +604,33 @@ __firehose_critical_region_leave(void) {
+         return;
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_SANTONI)
++firehose_buffer_t
++__firehose_buffer_create(size_t *size __unused)
++{
++        return (firehose_buffer_t)kernel_firehose_addr;
++}
++
++void
++__firehose_merge_updates(firehose_push_reply_t update __unused)
++{
++}
++
++firehose_tracepoint_t
++__firehose_buffer_tracepoint_reserve(uint64_t stamp __unused,
++    firehose_stream_t stream __unused, uint16_t pubsize __unused,
++    uint16_t privsize __unused, uint8_t **privptr)
++{
++        if (privptr) {
++                *privptr = NULL;
++        }
++        return NULL;
++}
++
++void
++__firehose_buffer_tracepoint_flush(firehose_tracepoint_t ft __unused,
++    firehose_tracepoint_id_u ftid __unused)
++{
++}
++#endif /* ARM64_BOARD_CONFIG_SANTONI */
++
+diff --git a/makedefs/MakeInc.def b/makedefs/MakeInc.def
+index b2c7ee7..a728382 100644
+--- a/makedefs/MakeInc.def
++++ b/makedefs/MakeInc.def
+@@ -235,7 +235,7 @@ CFLAGS_X86_64	= -Dx86_64 -DX86_64 -D__X86_64__ -DLP64 \
+ 				-DPAGE_SIZE_FIXED -mkernel -msoft-float
+ 
+ CFLAGS_X86_64H = $(CFLAGS_X86_64)
+-CFLAGS_ARM64   = -Darm64 -DARM64 -D__ARM64__ -DLP64 -mkernel -mno-implicit-float
++CFLAGS_ARM64   = -Darm64 -DARM64 -D__ARM64__ -DLP64 -DCONFIG_EMBEDDED=1 -mkernel -mno-implicit-float -Wno-implicit-function-declaration
+ 
+ CFLAGS_RELEASEARM64     = -O2
+ CFLAGS_DEVELOPMENTARM64 = -O2
+diff --git a/osfmk/arm/caches.c b/osfmk/arm/caches.c
+index 5f37e20..00fc859 100644
+--- a/osfmk/arm/caches.c
++++ b/osfmk/arm/caches.c
+@@ -384,6 +384,7 @@ platform_cache_shutdown(
+ void
+ platform_cache_disable(void)
+ {
++#if defined(__arm__)
+ 	uint32_t sctlr_value = 0;
+ 
+ 	/* Disable dcache allocation. */
+@@ -395,7 +396,7 @@ platform_cache_disable(void)
+ 	__asm__ volatile("mcr p15, 0, %0, c1, c0, 0\n"
+ 	                 "isb"
+ 	                 :: "r"(sctlr_value));
+-
++#endif
+ }
+ 
+ void
+diff --git a/osfmk/arm/proc_reg.h b/osfmk/arm/proc_reg.h
+index ca58e18..c9261ee 100644
+--- a/osfmk/arm/proc_reg.h
++++ b/osfmk/arm/proc_reg.h
+@@ -157,6 +157,19 @@
+ #define __ARM_GLOBAL_SLEEP_BIT__ 1
+ #define __ARM_PAN_AVAILABLE__ 1
+ 
++#elif defined (SANTONI)
++#define	__ARM_ARCH__	8
++#define __ARM_VMSA__	8
++#define	__ARM_SMP__	1
++#define	__ARM_VFP__	4
++#define __ARM_COHERENT_CACHE__ 1
++#define __ARM_COHERENT_IO__ 1
++#define	__ARM_IC_NOALIAS_ICACHE__ 1
++#define __ARM_L1_PTW__ 1
++#define __ARM_DEBUG__	7
++#define __ARM_ENABLE_SWAP__ 1
++#define __ARM_V8_CRYPTO_EXTENSIONS__ 1
++
+ #else
+ #error processor not supported
+ #endif
+@@ -281,7 +294,7 @@
+ 
+ #define	DFSR_WRITE		0x00000800	/* write data abort fault */
+ 
+-#if defined (ARMA7) || defined (APPLE_ARM64_ARCH_FAMILY)
++#if defined (ARMA7) || defined (APPLE_ARM64_ARCH_FAMILY) || defined (SANTONI)
+ 
+ #define TEST_FSR_VMFAULT(status)	\
+ 				(((status) == FSR_PFAULT)	\
+@@ -451,6 +464,32 @@
+ #define L2_SWAY	(L2_CSIZE - L2_NWAY)		/* set size 1<<L2_SWAY */
+ #define L2_NSET	(L2_SWAY - L2_CLINE)		/* lines per way 1<<L2_NSET */
+ 
++#elif defined (SANTONI)
++
++/* Cortex-A53 I-Cache & D-Cache (32 KiB L1, 64-byte lines, 4-way) */
++#define MMU_I_CLINE	6		/* cache line size as 1<<MMU_I_CLINE (64) */
++#define MMU_CSIZE	15		/* cache size as 1<<MMU_CSIZE (32K) */
++#define MMU_CLINE	6		/* cache line size as 1<<MMU_CLINE (64) */
++#define MMU_NWAY	2		/* set associativity 1<<MMU_NWAY (4) */
++#define MMU_I7SET	6
++#define MMU_I7WAY	30
++#define MMU_I9WAY	30
++
++#define MMU_SWAY	(MMU_CSIZE - MMU_NWAY)
++#define MMU_NSET	(MMU_SWAY - MMU_CLINE)
++
++/* L2-Cache (512 KiB / 1 MiB, 64-byte lines, 16-way) */
++#define __ARM_L2CACHE__ 1
++#define L2_CSIZE	__ARM_L2CACHE_SIZE_LOG__
++#define L2_CLINE	6
++#define L2_NWAY		4
++#define L2_I7SET	6
++#define L2_I7WAY	28
++#define L2_I9WAY	28
++
++#define L2_SWAY	(L2_CSIZE - L2_NWAY)
++#define L2_NSET	(L2_SWAY - L2_CLINE)
++
+ #else
+ #error processor not supported
+ #endif
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+index c4e6ba1..31b6e82 100644
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -1637,7 +1637,7 @@ dcache_flush_trap(vm_map_address_t start, vm_map_size_t size)
+ 	/* Set recovery function */
+ 	thread->recover = (vm_address_t)cache_trap_recover;
+ 
+-#if defined(APPLE_ARM64_ARCH_FAMILY)
++#if defined(APPLE_ARM64_ARCH_FAMILY) || defined(ARM64_BOARD_CONFIG_SANTONI)
+ 	/*
+ 	 * We're coherent on Apple ARM64 CPUs, so this could be a nop.  However,
+ 	 * if the region given us is bad, it would be good to catch it and
+@@ -1680,7 +1680,7 @@ icache_invalidate_trap(vm_map_address_t start, vm_map_size_t size)
+ 	/* Set recovery function */
+ 	thread->recover = (vm_address_t)cache_trap_recover;
+ 
+-#if defined(APPLE_ARM64_ARCH_FAMILY)
++#if defined(APPLE_ARM64_ARCH_FAMILY) || defined(ARM64_BOARD_CONFIG_SANTONI)
+ 	/* Clean dcache to unification, except we're coherent on Apple ARM64 CPUs */
+ #else
+ #error Make sure not cleaning is right for this platform!
+@@ -1774,7 +1774,7 @@ _enable_virtual_timer(void)
+ void
+ fiq_context_init(boolean_t enable_fiq __unused)
+ {
+-#if defined(APPLE_ARM64_ARCH_FAMILY)
++#if defined(APPLE_ARM64_ARCH_FAMILY) || defined(ARM64_BOARD_CONFIG_SANTONI)
+ 	/* Could fill in our own ops here, if we needed them */
+ 	uint64_t 	ticks_per_sec, ticks_per_event, events_per_sec;
+ 	uint32_t	bit_index;
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index 6c3f7b9..c7d73e1 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -1304,6 +1304,10 @@ handle_simd_trap(arm_saved_state_t *state, uint32_t esr)
+ 	exception_triage(exception, codes, numcodes);
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_SANTONI)
++extern void cpu_signal_handler(void);
++#endif
++
+ void
+ sleh_irq(arm_saved_state_t *state)
+ {
+diff --git a/osfmk/chud/arm/chud_xnu_private.h b/osfmk/chud/arm/chud_xnu_private.h
+new file mode 100644
+index 0000000..f7fc66c
+--- /dev/null
++++ b/osfmk/chud/arm/chud_xnu_private.h
+@@ -0,0 +1,13 @@
++/*
++ * Stub ARM/ARM64 CHUD private header for open-source xnu-4570.1.46 builds.
++ */
++#ifndef _ARM_CHUD_XNU_PRIVATE_H_
++#define _ARM_CHUD_XNU_PRIVATE_H_
++
++#include <kern/queue.h>
++
++typedef struct {
++	void	*cpu_chud_fn_tablep;
++} chudcpu_data_t;
++
++#endif /* _ARM_CHUD_XNU_PRIVATE_H_ */
+diff --git a/osfmk/vm/vm_object.c b/osfmk/vm/vm_object.c
+index a7820e3..baa657e 100644
+--- a/osfmk/vm/vm_object.c
++++ b/osfmk/vm/vm_object.c
+@@ -352,7 +352,7 @@ _vm_object_allocate(
+ 		"vm_object_allocate, object 0x%X size 0x%X\n",
+ 		object, size, 0,0,0);
+ 
+-	*object = vm_object_template;
++	bcopy(&vm_object_template, object, sizeof(*object));
+ 	vm_page_queue_init(&object->memq);
+ #if UPL_DEBUG || CONFIG_IOSCHED
+ 	queue_init(&object->uplq);
+diff --git a/pexpert/pexpert/arm64/SANTONI.h b/pexpert/pexpert/arm64/SANTONI.h
+index 8e107a7..b7baa68 100644
+--- a/pexpert/pexpert/arm64/SANTONI.h
++++ b/pexpert/pexpert/arm64/SANTONI.h
+@@ -11,13 +11,6 @@
+ #define NO_ECORE                        1
+ 
+ #define ARM_ARCH_TIMER                  1
+-#define __ARM_ARCH__                    8
+-#define __ARM_VMSA__                    8
+-#define __ARM_VFP__                     4
+-#define __ARM_COHERENT_CACHE__          1
+-#define __ARM_DEBUG__                   7
+-#define __ARM_ENABLE_SWAP__             1
+-#define __ARM_V8_CRYPTO_EXTENSIONS__    1
+ #define __ARM_PAN_AVAILABLE__           0
+ #define __ARM_16K_PG__                  0
+ 
