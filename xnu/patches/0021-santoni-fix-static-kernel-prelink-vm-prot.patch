@@ -1,0 +1,63 @@
+diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
+index ae8a628..6f1eb93 100644
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -569,6 +569,8 @@ arm_vm_page_granular_prot(vm_offset_t start, unsigned long size,
+ 			tmplate = tmplate | ARM_TTE_BLOCK_NX;
+ 			if (tte_prot_XN)
+ 				tmplate = tmplate | ARM_TTE_BLOCK_PNX;
++			else
++				tmplate = tmplate & ~ARM_TTE_BLOCK_PNX;
+ 
+ 			*tte2 = tmplate;
+ 		}
+@@ -622,7 +624,7 @@ arm_vm_prot_init(boot_args * args)
+ 	 * routines to assume they will have a physically contiguous chunk of memory to deal
+ 	 * with during bootstrap, while reclaiming this memory later.
+ 	 */
+-	if (segPRELINKTEXTB >= gVirtBase) {
++	if (segSizePRELINKTEXT > 0 && segPRELINKTEXTB >= gVirtBase && segPRELINKTEXTB < segTEXTB) {
+ 		arm_vm_page_granular_RWNX(gVirtBase, segPRELINKTEXTB - gVirtBase, use_small_page_mappings); // Memory for the VM
+ 
+ 		/* Map coalesced kext TEXT segment RWNX for now */
+@@ -736,7 +738,7 @@ arm_vm_prot_finalize(boot_args * args)
+ 	 * should be immediately followed by XNU's TEXT segment
+ 	 */
+ 
+-	if (segPRELINKTEXTB >= gVirtBase) {
++	if (segSizePRELINKTEXT > 0 && segPRELINKTEXTB >= gVirtBase && segPRELINKTEXTB < segTEXTB) {
+ 		ml_static_mfree(gVirtBase, segPRELINKTEXTB - gVirtBase);
+ 
+ 		if (!segSizePLKDATACONST && !segSizePLKTEXTEXEC) {
+@@ -989,8 +991,13 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ 
+ 	vm_kernel_base = segTEXTB;
+ 	vm_kernel_top = (vm_offset_t) &last_kernel_symbol;
+-	vm_kext_base = segPRELINKTEXTB;
+-	vm_kext_top = vm_kext_base + segSizePRELINKTEXT;
++	if (segSizePRELINKTEXT > 0 && segPRELINKTEXTB < segTEXTB) {
++		vm_kext_base = segPRELINKTEXTB;
++		vm_kext_top = vm_kext_base + segSizePRELINKTEXT;
++	} else {
++		vm_kext_base = segTEXTB;
++		vm_kext_top = segTEXTB;
++	}
+ 
+ 	vm_prelink_stext = segPRELINKTEXTB;
+ 	if (!segSizePLKTEXTEXEC && !segSizePLKDATACONST) {
+@@ -1104,8 +1111,13 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ 	 */
+ 	sane_size = mem_size - (avail_start - gPhysBase);
+ 	max_mem = mem_size;
+-	vm_kernel_slid_base = segPRELINKTEXTB;
+-	vm_kernel_slid_top = vm_prelink_einfo;
++	if (segSizePRELINKTEXT > 0 && segPRELINKTEXTB < segTEXTB) {
++		vm_kernel_slid_base = segPRELINKTEXTB;
++		vm_kernel_slid_top = vm_prelink_einfo;
++	} else {
++		vm_kernel_slid_base = segTEXTB;
++		vm_kernel_slid_top = end_kern;
++	}
+ 	vm_kernel_slide = segTEXTB-0xfffffff007004000;
+ 	vm_kernel_stext = segTEXTB;
+ 	if (segSizeDATACONST || segSizeTEXTEXEC) {
