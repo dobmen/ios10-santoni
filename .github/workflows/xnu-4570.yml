@@ -102,6 +102,7 @@ jobs:
             SYMROOT="$PWD/out/sym" \
             DSTROOT="$PWD/out/dst" \
             BUILD_WERROR=0 \
+            BUILD_DSYM=0 \
             DO_CTFCONVERT=0 \
             DO_CTFMERGE=0 \
             DO_CTFMACHO=0 \
@@ -112,7 +113,14 @@ jobs:
             LDFLAGS_KERNEL_SDK="" \
             2>&1 | tee out/build.log
 
-      - name: Collect kernel and build log
+      - name: Download Santoni boot shim from Ubuntu job
+        uses: actions/download-artifact@v4
+        if: always()
+        with:
+          name: santoni-ios10-shim
+          path: out/shim
+
+      - name: Collect kernel, pack boot.img, and upload log
         if: always()
         run: |
           mkdir -p out/artifacts
@@ -127,6 +135,12 @@ jobs:
           done
           python3 tools/mkadt.py out/artifacts/santoni-ios10.adt --native
           python3 tools/mkadt.py out/artifacts/santoni-ios10-qemu.adt --qemu --native
+          if [ -f out/artifacts/mach.development.santoni ] && [ -f out/shim/Image ]; then
+            CMDLINE="debug=0x14e serial=3 disable_kprintf_output=0 cs_enforcement_disable=1 rd=emmcroot0 emmcrw=1 rootrw=1 wdt=-1 -v keepsyms=1 santoni"
+            python3 tools/mkpayload.py out/artifacts/mach.development.santoni out/artifacts/santoni-ios10.adt out/artifacts/payload.bin --cmdline "$CMDLINE"
+            python3 tools/mkbootimg.py --kernel out/shim/Image --ramdisk out/artifacts/payload.bin --output out/artifacts/santoni-ios10-boot.img --base 0x80000000 --pagesize 2048 --header_version 0 --cmdline "$CMDLINE"
+            shasum -a 256 out/artifacts/santoni-ios10-boot.img >> out/artifacts/SHA256SUMS
+          fi
           ls -la out/artifacts
 
       - name: Upload XNU 4570 artifacts
