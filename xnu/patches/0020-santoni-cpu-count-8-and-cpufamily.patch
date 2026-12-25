@@ -1,0 +1,29 @@
+diff --git a/osfmk/arm/cpuid.c b/osfmk/arm/cpuid.c
+index 2782475..0648220 100644
+--- a/osfmk/arm/cpuid.c
++++ b/osfmk/arm/cpuid.c
+@@ -125,6 +125,11 @@ cpuid_get_cpufamily(void)
+ 	switch (cpuid_info()->arm_info.arm_implementor) {
+ 	case CPU_VID_ARM:
+ 		switch (cpuid_info()->arm_info.arm_part) {
++#if defined(ARM64_BOARD_CONFIG_SANTONI)
++		case 0xD03: /* Cortex-A53 */
++			cpufamily = CPUFAMILY_ARM_TWISTER;
++			break;
++#endif
+ 		case CPU_PART_CORTEXA9:
+ 			cpufamily = CPUFAMILY_ARM_14;
+ 			break;
+diff --git a/pexpert/pexpert/arm64/board_config.h b/pexpert/pexpert/arm64/board_config.h
+index bda0226..5234f68 100644
+--- a/pexpert/pexpert/arm64/board_config.h
++++ b/pexpert/pexpert/arm64/board_config.h
+@@ -107,7 +107,7 @@
+ #define __ARM_L2CACHE_SIZE_LOG__ 20
+ #define ARM_BOARD_WFE_TIMEOUT_NS 1000
+ #define ARM_BOARD_CLASS_SANTONI
+-#define MAX_CPUS 8
++#define CPU_COUNT 8
+ #endif  /* ARM64_BOARD_CONFIG_SANTONI */
+ 
+ 
