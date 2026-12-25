@@ -1,0 +1,18 @@
+diff --git a/pexpert/pexpert/arm64/SANTONI.h b/pexpert/pexpert/arm64/SANTONI.h
+index b7baa68..b17b8ad 100644
+--- a/pexpert/pexpert/arm64/SANTONI.h
++++ b/pexpert/pexpert/arm64/SANTONI.h
+@@ -12,7 +12,12 @@
+ 
+ #define ARM_ARCH_TIMER                  1
+ #define __ARM_PAN_AVAILABLE__           0
+-#define __ARM_16K_PG__                  0
++/*
++ * CRITICAL: proc_reg.h tests `#ifdef __ARM_16K_PG__` (not `#if`)!
++ * Defining __ARM_16K_PG__ to 0 enables 16 KiB TCR/TTBR/L2 page tables,
++ * which faults at MMU enable on Cortex-A53 (MMFR0.TGran16 == 0).
++ */
++#undef __ARM_16K_PG__
+ 
+ /* Qualcomm MSM8937 / MSM8940 uses memory-mapped QGIC2 (GICv2), not GICv3. */
+ #define HAS_GIC_V3                      0

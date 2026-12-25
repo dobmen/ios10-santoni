@@ -32,24 +32,28 @@ Built on the hardware bring-up foundation of [`console-ramoops/ios-santoni`](htt
 6. `0006-santoni-sdhci-emmc-root.patch` — Polled MSM v4 SDHCI eMMC 5.1 driver (`0x07824000`, CRC32-verified GPT parser, `rd=emmcroot0` -> `userdata`).
 7. `0007-santoni-4k-dyld-and-codesign.patch` — Accept 16 KiB-signed iPhone 6s binaries & dyld shared caches on 4 KiB Cortex-A53 pages and default `cs_enforcement_disable=1` for bring-up.
 
-## Quick Start
+## Quick Start (including Remote PC / Antigravity Setup)
+See **[HANDOFF.md](HANDOFF.md)** and **[AGENTS.md](AGENTS.md)** for full instructions to clone and continue this project on any remote PC with Antigravity.
+
 ### 1. Build the Boot Shim & Run Host Tests (Linux / WSL2)
 ```bash
 bash shim/build.sh
 ```
 ### 2. Compile the XNU 4570.1.46 Kernel (GitHub Actions macOS Runner)
-Push this repository to GitHub and trigger **Actions → `xnu-4570-santoni`**.
-### 3. Build the iOS 10.3.3 RootFS Image (Linux / WSL2 with `apfs-fuse` + `hfsprogs`)
+Push to GitHub (or trigger **Actions → `xnu-4570-santoni`** on `macos-15-intel`). CI builds `mach.development.santoni`, audits it with `tools/audit_kernel_a53.py` (0 LSE/PAC/PAN/Apple-S3 + 4 KiB granule), and uploads `santoni-ios10-boot.img`, `santoni-ios10-init64-boot.img`, and `santoni-ios10-init32-boot.img`.
+### 3. Extract Device Resources & Pack Hardware `fastboot boot` Images
 ```bash
-python3 tools/extract_im4p_adt.py /path/to/iPhone_4.7_10.3.3_14G60_Restore.ipsw -o resources/n71ap.adt
-bash tools/mkios10root.sh /path/to/iPhone_4.7_10.3.3_14G60_Restore.ipsw out/ios10-root.img 6G
+python3 tools/extract_im4p_adt.py /path/to/iPhone_4.7_10.3.3_14G60_Restore.ipsw resources/n71ap.adt
+python3 tools/extract_santoni_dtbs.py /path/to/santoni-twrp-or-boot.img resources/santoni_appended_dtbs.bin
+bash tools/pack_hw_boot.sh /path/to/mach.development.santoni out/hw
+fastboot boot out/hw/santoni-ios10-hw-init64-boot.img
 ```
-### 4. Pack Kernel + RAM-Boot on Redmi 4X (`santoni`)
+### 4. Build the iOS 10.3.3 RootFS Image (Linux / WSL2 with `apfs-fuse` + `hfsprogs`)
 ```bash
-bash shim/build.sh /path/to/kernel.development.santoni
-fastboot boot shim/out/shim-boot.img
+bash tools/mkios10root.sh /path/to/iPhone_4.7_10.3.3_14G60_Restore.ipsw out/ios10-root.img 6G
 ```
 
 ## Current Status & Next Bring-Up Milestones
-- **Verified locally:** All 7 `xnu-4570.1.46` patches apply cleanly to upstream `xnu-4570.1.46`; freestanding ARM64 boot shim compiles and passes host tests (`host_test`, `gic_test`, `loader_test`); `N71AP` ADT extraction and generation pass; 32-bit `armv7s` EL0 probe assembles cleanly; iOS 10.3.3 RootFS DMG (`058-75017-062.dmg`) verified as unencrypted zlib/raw APFS.
-- **Next hardware/CI milestones:** Run the first `macos-15` GitHub Actions XNU 4570.1.46 compile pass to clear any Xcode 16 / modern-SDK header/stub issues on `xnu-4570`, then port `ios-santoni`'s remaining IOKit drivers (`SweetFramebuffer` 24bpp IOMFB, `IOSurface`, built-in HFS+ kext, FT5435 touch + power/volume keys, and PSCI SMP).
+- **Green macOS CI & Audited Kernel (Patches `0001`–`0019`):** `mach.development.santoni` (`xnu-4570.1.46`) compiles and links cleanly on `macos-15-intel` with 0 LSE/PAC/PAN/Apple-`S3_*` instructions, restored AArch32 EL0 vectors/syscalls, live 720×1280 24bpp framebuffer console, `SantoniPlatformExpert`, `SantoniCPU` + QGIC2 + PSCI SMP, and `mockfs` (`rd=md0`) 64-bit + 32-bit PID 1 probes.
+- **First Real Redmi 4X Hardware Boot:** Bare-metal shim booted on MSM8937 (`MIDR=0x410FD034`, `MPIDR=0x80000100`, `MMFR0 tg16=0`), unpacked XNU to `0x98000000`, and entered `start_first_cpu` (Stage 0 white bar). Patch `0019` (`#undef __ARM_16K_PG__`) fixes the `#ifdef __ARM_16K_PG__` 16 KiB page-table bug for Cortex-A53 MMU enable.
+- **Next (Milestone 3):** Verify Stage 1 → live console → PID 1 on Redmi 4X, then port built-in HFS+ (`hfs-407.1.3`), AMFI/AKS/Sandbox/IOWatchdog stubs, 24bpp `IOMobileFramebuffer` + `IOSurface`, and FT5435 touch + power/volume keys.
