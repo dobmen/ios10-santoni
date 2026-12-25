@@ -1,0 +1,83 @@
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+index 5f2b035..d86ec7e 100644
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -1527,7 +1527,11 @@ ml_set_decrementer(uint32_t dec_value)
+ 	if (cdp->cpu_set_decrementer_func)  {
+ 		((void (*)(uint32_t))cdp->cpu_set_decrementer_func)(dec_value);
+ 	} else {
++#if defined(ARM64_BOARD_CONFIG_SANTONI)
++		__asm__ volatile("msr CNTV_TVAL_EL0, %0; isb" : : "r"((uint64_t)dec_value));
++#else
+ 		__asm__ volatile("msr CNTP_TVAL_EL0, %0" : : "r"((uint64_t)dec_value));
++#endif
+ 	}
+ }
+ 
+@@ -1538,9 +1542,15 @@ uint64_t ml_get_hwclock()
+ 	// ISB required by ARMV7C.b section B8.1.2 & ARMv8 section D6.1.2
+ 	// "Reads of CNTPCT[_EL0] can occur speculatively and out of order relative
+ 	// to other instructions executed on the same processor."
++#if defined(ARM64_BOARD_CONFIG_SANTONI)
++	__asm__ volatile("isb\n"
++			 "mrs %0, CNTVCT_EL0"
++			 : "=r"(timebase));
++#else
+ 	__asm__ volatile("isb\n"
+ 			 "mrs %0, CNTPCT_EL0"
+ 			 : "=r"(timebase));
++#endif
+ 
+ 	return timebase;
+ }
+@@ -1564,7 +1574,12 @@ ml_get_decrementer()
+ 	} else {
+ 		uint64_t wide_val;
+ 
++#if defined(ARM64_BOARD_CONFIG_SANTONI)
++		__asm__ volatile("mrs %0, CNTV_TVAL_EL0" : "=r"(wide_val));
++		wide_val &= 0xffffffffULL;
++#else
+ 		__asm__ volatile("mrs %0, CNTP_TVAL_EL0" : "=r"(wide_val));
++#endif
+ 		dec = (uint32_t)wide_val;
+ 		assert(wide_val == (uint64_t)dec);
+ 	}
+@@ -1577,7 +1592,11 @@ ml_get_timer_pending()
+ {
+ 	uint64_t cntp_ctl;
+ 
++#if defined(ARM64_BOARD_CONFIG_SANTONI)
++	__asm__ volatile("mrs %0, CNTV_CTL_EL0" : "=r"(cntp_ctl));
++#else
+ 	__asm__ volatile("mrs %0, CNTP_CTL_EL0" : "=r"(cntp_ctl));
++#endif
+ 	return ((cntp_ctl & CNTP_CTL_EL0_ISTATUS) != 0) ? TRUE : FALSE;
+ }
+ 
+@@ -1755,6 +1774,9 @@ _enable_timebase_event_stream(uint32_t bit_index)
+ 	 */
+ 	if (user_timebase_allowed()) {
+ 		cntkctl |= CNTKCTL_EL1_PL0PCTEN;
++#if defined(ARM64_BOARD_CONFIG_SANTONI)
++		cntkctl |= CNTKCTL_EL1_PL0VCTEN;
++#endif
+ 	}
+ 
+ 	__asm__ volatile ("msr	CNTKCTL_EL1, %0" : : "r"(cntkctl));
+@@ -1766,9 +1788,15 @@ _enable_timebase_event_stream(uint32_t bit_index)
+ static void
+ _enable_virtual_timer(void)
+ {
++#if defined(ARM64_BOARD_CONFIG_SANTONI)
++	uint64_t cntvctl = CNTV_CTL_EL0_ENABLE;
++
++	__asm__ volatile ("msr CNTV_CTL_EL0, %0; isb" : : "r"(cntvctl));
++#else
+ 	uint64_t cntvctl = CNTP_CTL_EL0_ENABLE; /* One wants to use 32 bits, but "mrs" prefers it this way */
+ 
+ 	__asm__ volatile ("msr CNTP_CTL_EL0, %0" : : "r"(cntvctl));
++#endif
+ }
+ 
+ void
