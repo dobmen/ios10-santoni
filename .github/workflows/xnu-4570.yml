@@ -117,7 +117,14 @@ jobs:
         run: |
           mkdir -p out/artifacts
           cp out/build.log out/artifacts/ || true
-          find out/obj out/dst -maxdepth 4 -name 'kernel.*' -exec cp {} out/artifacts/ \; 2>/dev/null || true
+          find out/obj out/sym out/dst -maxdepth 4 \( -name 'kernel.*' -o -name 'mach.*' \) -type f ! -name '*.dSYM' -exec cp {} out/artifacts/ \; 2>/dev/null || true
+          for k in out/artifacts/mach.* out/artifacts/kernel.*; do
+            if [ -f "$k" ]; then
+              file "$k" || true
+              otool -h "$k" || true
+              shasum -a 256 "$k" >> out/artifacts/SHA256SUMS || true
+            fi
+          done
           python3 tools/mkadt.py out/artifacts/santoni-ios10.adt --native
           python3 tools/mkadt.py out/artifacts/santoni-ios10-qemu.adt --qemu --native
           ls -la out/artifacts

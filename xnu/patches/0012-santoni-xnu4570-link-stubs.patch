@@ -1,0 +1,108 @@
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+index 31b6e82..5b64d82 100644
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -2046,3 +2046,35 @@ ex_cb_action_t ex_cb_invoke(
+ 	return EXCB_ACTION_NONE;
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_SANTONI)
++/* CHUD/kperf stubs for open-source xnu-4570.1.46 Santoni builds */
++void *
++chudxnu_cpu_alloc(boolean_t boot_processor __unused)
++{
++	return NULL;
++}
++
++void
++chudxnu_cpu_free(void *cp __unused)
++{
++}
++
++void
++chudxnu_cpu_signal_handler(void)
++{
++}
++
++kern_return_t
++chudxnu_thread_get_callstack64_kperf(
++	thread_t thread __unused,
++	uint64_t *callStack __unused,
++	mach_msg_type_number_t *count,
++	boolean_t user_only __unused)
++{
++	if (count) {
++		*count = 0;
++	}
++	return KERN_FAILURE;
++}
++#endif /* ARM64_BOARD_CONFIG_SANTONI */
++
+diff --git a/osfmk/arm64/machine_routines_asm.s b/osfmk/arm64/machine_routines_asm.s
+index 915dffe..537eaad 100644
+--- a/osfmk/arm64/machine_routines_asm.s
++++ b/osfmk/arm64/machine_routines_asm.s
+@@ -947,6 +947,22 @@ cpu_defeatures_set_ret:
+ 	ret
+ #endif
+ 
++#elif defined(SANTONI)
++	.text
++	.align 2
++	.globl EXT(arm64_prepare_for_sleep)
++LEXT(arm64_prepare_for_sleep)
++Lwfi_santoni_sleep:
++	dsb		sy
++	isb		sy
++	wfi
++	b		Lwfi_santoni_sleep
++
++	.text
++	.align 2
++	.globl EXT(arm64_force_wfi_clock_gate)
++LEXT(arm64_force_wfi_clock_gate)
++	ret
+ #endif
+ 
+ #ifdef MONITOR
+diff --git a/osfmk/kern/ipc_mig.c b/osfmk/kern/ipc_mig.c
+index 8114708..1835d3d 100644
+--- a/osfmk/kern/ipc_mig.c
++++ b/osfmk/kern/ipc_mig.c
+@@ -1034,3 +1034,36 @@ mig_object_no_senders(
+  * The implementation of this part of MIG objects is coming
+  * "Real Soon Now"(TM).
+  */
++
++/*
++ * Compatibility wrapper for modern Xcode MIG-generated kernel clients that
++ * emit mach_msg_destroy_from_kernel() on error paths.
++ */
++void mach_msg_destroy_from_kernel(mach_msg_header_t *msg);
++
++void
++mach_msg_destroy_from_kernel(mach_msg_header_t *msg)
++{
++	if (msg == NULL) {
++		return;
++	}
++	mach_msg_type_name_t remote_type = MACH_MSGH_BITS_REMOTE(msg->msgh_bits);
++	mach_msg_type_name_t local_type = MACH_MSGH_BITS_LOCAL(msg->msgh_bits);
++	ipc_port_t remote = (ipc_port_t)msg->msgh_remote_port;
++	ipc_port_t local = (ipc_port_t)msg->msgh_local_port;
++
++	if (IP_VALID(remote)) {
++		if (remote_type == MACH_MSG_TYPE_MOVE_SEND) {
++			ipc_port_release_send(remote);
++		} else if (remote_type == MACH_MSG_TYPE_MOVE_SEND_ONCE) {
++			ipc_port_release_sonce(remote);
++		}
++	}
++	if (IP_VALID(local)) {
++		if (local_type == MACH_MSG_TYPE_MOVE_SEND) {
++			ipc_port_release_send(local);
++		} else if (local_type == MACH_MSG_TYPE_MOVE_SEND_ONCE) {
++			ipc_port_release_sonce(local);
++		}
++	}
++}
