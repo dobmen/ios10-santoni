@@ -53,7 +53,7 @@ new file mode 100644
 index 0000000..91c1e3d
 --- /dev/null
 +++ b/bsd/kern/santoni_pthread_compat.h
-@@ -0,0 +1,23 @@
+@@ -0,0 +1,25 @@
 +/*
 + * Compile Apple OSS libpthread-301.1.6 inside the SANTONI static kernel using
 + * its kext (KPI) view of BSD headers. All private kernel state is accessed via
@@ -69,6 +69,8 @@ index 0000000..91c1e3d
 +
 +/* The 7-argument kext API forwards to the 8-argument kernel vm_fault. */
 +#define vm_fault vm_fault_external
++#define mach_vm_allocate mach_vm_allocate_external
++#define mach_vm_map mach_vm_map_external
 +
 +/* Avoid symbol collisions with kernel-side shim symbols. */
 +#define pthread_kern santoni_pthread_kern
