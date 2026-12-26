@@ -77,6 +77,13 @@ new_dirty = """\t/* don't mount a writable volume if its dirty, it must be clean
 if vtext.count(old_dirty) != 1:
     raise SystemExit(f"HFS dirty-mount check changed: {vpath}")
 vpath.write_text(vtext.replace(old_dirty, new_dirty, 1))
+
+# 3. Expose hfs_encodings.h types when TARGET_OS_EMBEDDED=1 (iphoneos SDK)
+epath = target / "hfs_encodings" / "hfs_encodings.h"
+etext = epath.read_text()
+if etext.count("#if !TARGET_OS_EMBEDDED") != 1:
+    raise SystemExit(f"HFS encodings header changed: {epath}")
+epath.write_text(etext.replace("#if !TARGET_OS_EMBEDDED", "#if 1", 1))
 PY
 
 if command -v xcrun >/dev/null 2>&1; then
