@@ -227,15 +227,24 @@ index e62a081..52836c1 100644
  	}
  #endif
 diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
-index 6854f23..1acf718 100644
+index 6854f23..92c8e8c 100644
 --- a/iokit/Kernel/IOUserClient.cpp
 +++ b/iokit/Kernel/IOUserClient.cpp
-@@ -2181,6 +2181,13 @@ static kern_return_t internal_io_service_get_matching_services(
+@@ -31,6 +31,9 @@
+ #include <IOKit/IOKitServer.h>
+ #include <IOKit/IOKitKeysPrivate.h>
+ #include <IOKit/IOUserClient.h>
++#if defined(ARM64_BOARD_CONFIG_SANTONI)
++extern "C" void santoni_bb_append_event(const char *line);
++#endif
+ #include <IOKit/IOService.h>
+ #include <IOKit/IORegistryEntry.h>
+ #include <IOKit/IOCatalogue.h>
+@@ -2181,6 +2184,12 @@ static kern_return_t internal_io_service_get_matching_services(
                  iok_lines++;
                  IOLog("IOK %s: match class=%s name=%s -> %u\n", pname,
                      pc ? pc->getCStringNoCopy() : "-", nm ? nm->getCStringNoCopy() : "-", cnt);
 +                if (strcmp(pname, "backboardd") == 0) {
-+                    extern "C" void santoni_bb_append_event(const char *line);
 +                    char ev[120];
 +                    snprintf(ev, sizeof(ev), "IOK m %s/%s -> %u",
 +                        pc ? pc->getCStringNoCopy() : "-", nm ? nm->getCStringNoCopy() : "-", cnt);
@@ -244,12 +253,11 @@ index 6854f23..1acf718 100644
              }
          }
  #endif
-@@ -3482,6 +3489,13 @@ kern_return_t is_io_service_open_extended(
+@@ -3482,6 +3491,12 @@ kern_return_t is_io_service_open_extended(
  	        open_lines++;
  	        IOLog("IOK %s: open %s type %u -> 0x%x\n", pname,
  	            service->getMetaClass()->getClassName(), (unsigned)connect_type, (unsigned)res);
 +	        if (strcmp(pname, "backboardd") == 0) {
-+	            extern "C" void santoni_bb_append_event(const char *line);
 +	            char ev[120];
 +	            snprintf(ev, sizeof(ev), "IOK o %s t=%u -> 0x%x",
 +	                service->getMetaClass()->getClassName(), (unsigned)connect_type, (unsigned)res);
