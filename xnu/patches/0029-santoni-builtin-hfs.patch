@@ -159,7 +159,7 @@ new file mode 100644
 index 0000000..56f7fe9
 --- /dev/null
 +++ b/bsd/santoni_hfs/santoni_hfs_compat.h
-@@ -0,0 +1,31 @@
+@@ -0,0 +1,33 @@
 +/*
 + * Compile Apple OSS hfs-407.1.3 inside the SANTONI static kernel with its kext
 + * (KPI) view of kernel headers and without SEP content protection.
@@ -189,6 +189,8 @@ index 0000000..56f7fe9
 +
 +/* Built in, not a loadable kext (see santoni_hfs_iokit.c). */
 +#define OSKextGetCurrentLoadTag santoni_hfs_current_load_tag
++#define kalloc kalloc_external
++#define ubc_create_upl ubc_create_upl_external
 +
 +#endif /* SANTONI_HFS_COMPAT_H */
 diff --git a/bsd/santoni_hfs/santoni_hfs_iokit.c b/bsd/santoni_hfs/santoni_hfs_iokit.c
