@@ -1,0 +1,297 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+index af0215c..3594b86 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -132,6 +132,7 @@ bsd/dev/random/randomdev.c		standard
+ bsd/dev/memdev.c			standard
+ bsd/dev/mem.c				standard
+ bsd/dev/santoni_sdhci.c			standard
++bsd/dev/santoni_sample.c			standard
+ bsd/dev/munge.c 			optional config_requires_u32_munging
+ bsd/dev/unix_startup.c			standard
+ 
+diff --git a/bsd/dev/santoni_sample.c b/bsd/dev/santoni_sample.c
+new file mode 100644
+index 0000000..4d0e7ee
+--- /dev/null
++++ b/bsd/dev/santoni_sample.c
+@@ -0,0 +1,111 @@
++/*
++ * SANTONI process sampler: periodically prints where backboardd / SpringBoard
++ * threads are sitting (user PC/LR/FP backtrace + shared cache slide), plus
++ * alive process summary if neither is running yet. Stops once GUI swaps.
++ */
++#include <pexpert/arm64/board_config.h>
++
++#if defined(ARM64_BOARD_CONFIG_SANTONI)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/proc.h>
++#include <sys/proc_internal.h>
++#include <kern/task.h>
++#include <kern/thread.h>
++#include <pexpert/pexpert.h>
++
++extern task_t proc_task(proc_t);
++extern int hz;
++extern int santoni_console_muted;
++extern void santoni_sample_task(const char *name, int pid, task_t task);
++extern void santoni_sample_start(void);
++
++static char santoni_sample_names[128];
++
++static bool
++santoni_sample_wanted(const char *name)
++{
++	size_t n = strlen(name);
++	for (const char *t = santoni_sample_names; *t;) {
++		const char *end = strchr(t, ',');
++		size_t tl = end ? (size_t)(end - t) : strlen(t);
++		if (tl == n && n > 0 && strncmp(t, name, n) == 0) {
++			return true;
++		}
++		if (!end) {
++			break;
++		}
++		t = end + 1;
++	}
++	return false;
++}
++
++struct sample_ctx {
++	int matched;
++	int total;
++	int list_len;
++	char list[256];
++};
++
++static int
++santoni_sample_proc(proc_t p, void *arg)
++{
++	struct sample_ctx *ctx = (struct sample_ctx *)arg;
++	char name[32];
++	proc_name(proc_pid(p), name, sizeof(name));
++	ctx->total++;
++	if (ctx->list_len < (int)sizeof(ctx->list) - 40) {
++		ctx->list_len += snprintf(ctx->list + ctx->list_len,
++		    sizeof(ctx->list) - (size_t)ctx->list_len, " %s[%d]", name, proc_pid(p));
++	}
++	if (santoni_sample_wanted(name)) {
++		ctx->matched++;
++		task_t task = proc_task(p);
++		if (task != TASK_NULL) {
++			santoni_sample_task(name, proc_pid(p), task);
++		}
++	}
++	return PROC_RETURNED;
++}
++
++static void
++santoni_sample_thread(__unused void *arg, __unused wait_result_t wr)
++{
++	static int chan;
++	if (!PE_parse_boot_argn("santoni_sample", santoni_sample_names, sizeof(santoni_sample_names))) {
++		strlcpy(santoni_sample_names, "backboardd,SpringBoard", sizeof(santoni_sample_names));
++	}
++	if (santoni_sample_names[0] == '-') {
++		return;
++	}
++	(void)tsleep(&chan, PZERO, "santonismp", 25 * hz);
++	for (int i = 0; i < 10; i++) {
++		if (santoni_console_muted) {
++			break;
++		}
++		struct sample_ctx ctx;
++		bzero(&ctx, sizeof(ctx));
++		printf("SMP --- sample %d ---\n", i);
++		proc_iterate(PROC_ALLPROCLIST, santoni_sample_proc, &ctx, NULL, NULL);
++		if (ctx.matched == 0) {
++			printf("SMP none of (%s) running (%d procs):%s\n",
++			    santoni_sample_names, ctx.total, ctx.list);
++		}
++		(void)tsleep(&chan, PZERO, "santonismp", 30 * hz);
++	}
++}
++
++void
++santoni_sample_start(void)
++{
++	static bool started;
++	if (started) {
++		return;
++	}
++	started = true;
++	thread_t thread;
++	if (kernel_thread_start(santoni_sample_thread, NULL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	}
++}
++#endif /* ARM64_BOARD_CONFIG_SANTONI */
+diff --git a/bsd/dev/santoni_sdhci.c b/bsd/dev/santoni_sdhci.c
+index 1e42dec..0b90656 100644
+--- a/bsd/dev/santoni_sdhci.c
++++ b/bsd/dev/santoni_sdhci.c
+@@ -2810,6 +2810,8 @@ santoni_sdhci_rootdev(dev_t *dev)
+ 	if (!se.ready) {
+ 		return ENXIO;
+ 	}
++	extern void santoni_sample_start(void);
++	santoni_sample_start();
+ 	*dev = se.bdev;
+ 	return 0;
+ }
+diff --git a/bsd/santoni_hfs/core/VolumeAllocation.c b/bsd/santoni_hfs/core/VolumeAllocation.c
+index f26811c..0f79563 100644
+--- a/bsd/santoni_hfs/core/VolumeAllocation.c
++++ b/bsd/santoni_hfs/core/VolumeAllocation.c
+@@ -3362,8 +3362,13 @@ Corruption:
+ 	panic("hfs: BlockMarkFreeInternal: blocks not allocated!");
+ 	__builtin_unreachable();
+ #else
+-	printf ("hfs: BlockMarkFreeInternal() trying to free unallocated blocks on volume %s <%u, %u>\n",
+-			vcb->vcbVN, startingBlock_in, numBlocks_in);
++	{
++		static uint32_t free_unalloc_logged;
++		if (free_unalloc_logged++ < 2) {
++			printf ("hfs: BlockMarkFreeInternal() trying to free unallocated blocks on volume %s <%u, %u>\n",
++				vcb->vcbVN, startingBlock_in, numBlocks_in);
++		}
++	}
+ 	hfs_mark_inconsistent(vcb, HFS_INCONSISTENCY_DETECTED);
+ 	err = EIO;
+ 	goto Exit;
+diff --git a/bsd/santoni_hfs/core/hfs_vfsops.c b/bsd/santoni_hfs/core/hfs_vfsops.c
+index 6d07488..97b21a4 100644
+--- a/bsd/santoni_hfs/core/hfs_vfsops.c
++++ b/bsd/santoni_hfs/core/hfs_vfsops.c
+@@ -4640,10 +4640,14 @@ void hfs_mark_inconsistent(struct hfsmount *hfsmp,
+ 	}
+ 	if ((hfsmp->hfs_flags & HFS_READ_ONLY)==0) {
+ 		switch (reason) {
+-		case HFS_INCONSISTENCY_DETECTED:
+-			printf("hfs_mark_inconsistent: Runtime corruption detected on %s, fsck will be forced on next mount.\n", 
+-				   hfsmp->vcbVN);
++		case HFS_INCONSISTENCY_DETECTED: {
++			static uint32_t incons_logged;
++			if (incons_logged++ < 2) {
++				printf("hfs_mark_inconsistent: Runtime corruption detected on %s, fsck will be forced on next mount.\n", 
++					   hfsmp->vcbVN);
++			}
+ 			break;
++		}
+ 		case HFS_ROLLBACK_FAILED:
+ 			printf("hfs_mark_inconsistent: Failed to roll back; volume `%s' might be inconsistent; fsck will be forced on next mount.\n", 
+ 				   hfsmp->vcbVN);
+diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
+index b16a516..6854f23 100644
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -2164,7 +2164,27 @@ static kern_return_t internal_io_service_get_matching_services(
+     obj = OSUnserializeXML(matching, matching_size);
+ 
+     if( (dict = OSDynamicCast( OSDictionary, obj))) {
+-        *existing = IOUserIterator::withIterator(IOService::getMatchingServices( dict ));
++        OSIterator *found = IOService::getMatchingServices( dict );
++#if defined(ARM64_BOARD_CONFIG_SANTONI)
++        {
++            static uint32_t iok_lines;
++            char pname[32];
++            proc_selfname(pname, sizeof(pname));
++            if (iok_lines < 80 && (strcmp(pname, "backboardd") == 0 || strcmp(pname, "SpringBoard") == 0)) {
++                unsigned int cnt = 0;
++                if (found != NULL) {
++                    while (found->getNextObject() != NULL) { cnt++; }
++                    found->reset();
++                }
++                OSString *pc = OSDynamicCast(OSString, dict->getObject(gIOProviderClassKey));
++                OSString *nm = OSDynamicCast(OSString, dict->getObject(gIONameMatchKey));
++                iok_lines++;
++                IOLog("IOK %s: match class=%s name=%s -> %u\n", pname,
++                    pc ? pc->getCStringNoCopy() : "-", nm ? nm->getCStringNoCopy() : "-", cnt);
++            }
++        }
++#endif
++        *existing = IOUserIterator::withIterator(found);
+ 	kr = kIOReturnSuccess;
+     } else
+ 	kr = kIOReturnBadArgument;
+@@ -3453,6 +3473,18 @@ kern_return_t is_io_service_open_extended(
+ 
+ 	res = service->newUserClient( owningTask, (void *) owningTask,
+ 		    connect_type, propertiesDict, &client );
++#if defined(ARM64_BOARD_CONFIG_SANTONI)
++	{
++	    static uint32_t open_lines;
++	    char pname[32];
++	    proc_selfname(pname, sizeof(pname));
++	    if (open_lines < 60 && (strcmp(pname, "backboardd") == 0 || strcmp(pname, "SpringBoard") == 0)) {
++	        open_lines++;
++	        IOLog("IOK %s: open %s type %u -> 0x%x\n", pname,
++	            service->getMetaClass()->getClassName(), (unsigned)connect_type, (unsigned)res);
++	    }
++	}
++#endif
+ 
+ 	if (propertiesDict)
+ 	    propertiesDict->release();
+diff --git a/osfmk/kern/exception.c b/osfmk/kern/exception.c
+index 6011778..e66f3c8 100644
+--- a/osfmk/kern/exception.c
++++ b/osfmk/kern/exception.c
+@@ -554,6 +554,56 @@ santoni_crash_log(const char *name, int pid, int sig, uint64_t code, uint64_t su
+ 	}
+ 	printf("%s\n", line);
+ }
++
++extern void santoni_sample_task(const char *name, int pid, task_t task);
++
++void
++santoni_sample_task(const char *name, int pid, task_t task)
++{
++	vm_map_t map = get_task_map(task);
++	uint64_t slide = 0;
++	int tn = 0;
++	thread_t thread;
++	vm_shared_region_t sr = vm_shared_region_get(task);
++
++	if (sr != NULL) {
++		slide = vm_shared_region_get_slide(sr);
++		vm_shared_region_deallocate(sr);
++	}
++	printf("SMP %s[%d] slide 0x%llx\n", name, pid, slide);
++
++	task_lock(task);
++	queue_iterate(&task->threads, thread, thread_t, task_threads) {
++		arm_saved_state_t *ss = find_user_regs(thread);
++		char line[200];
++		int n;
++		uint64_t fp;
++
++		if (ss == NULL || !is_saved_state64(ss)) {
++			continue;
++		}
++		if (tn >= 6) {
++			tn++;
++			continue;
++		}
++		fp = get_saved_state_fp(ss);
++		n = snprintf(line, sizeof(line), "SMP %s t%d pc 0x%llx lr 0x%llx bt", name, tn++,
++		    get_saved_state_pc(ss), get_saved_state_lr(ss));
++		for (int i = 0; i < 6 && fp != 0 && (fp & 7) == 0 && n < (int)sizeof(line) - 20; i++) {
++			uint64_t frame[2];
++			if (vm_map_read_user(map, fp, frame, sizeof(frame)) != KERN_SUCCESS) {
++				break;
++			}
++			n += snprintf(line + n, sizeof(line) - (size_t)n, " 0x%llx", frame[1]);
++			if (frame[0] <= fp) {
++				break;
++			}
++			fp = frame[0];
++		}
++		printf("%s\n", line);
++	}
++	task_unlock(task);
++}
+ #endif /* ARM64_BOARD_CONFIG_SANTONI */
+ 
+ kern_return_t
