@@ -1,0 +1,2223 @@
+diff --git a/iokit/Kernel/SantoniFramebuffer.cpp b/iokit/Kernel/SantoniFramebuffer.cpp
+new file mode 100644
+index 0000000..169c36d
+--- /dev/null
++++ b/iokit/Kernel/SantoniFramebuffer.cpp
+@@ -0,0 +1,650 @@
++/*
++ * Built-in 24-bpp IOMobileFramebuffer (AppleCLCD) for SANTONI (iOS 10.3.3 ABI).
++ *
++ * Redmi 4X's ABOOT continuous-splash framebuffer is 720x1280 24-bit BGR
++ * (stride 2160 bytes, depth 24, at 0x90001000). CoreAnimation composes in
++ * 32-bit BGRA, so we publish a 32-bit BGRA shadow IOSurface, compose swapped
++ * layers there, and fast-pack 4 pixels -> 12 bytes into the write-combined
++ * 24-bit panel on every SwapEnd.
++ *
++ * Verified directly from iOS 10.3.3 IOMobileFramebuffer.framework:
++ *   - IOServiceOpen(AppleCLCD, task, 0) -> IOMobileFramebufferUserClient
++ *   - IOServiceOpen(AppleCLCD, task, 3) -> IOSurfaceSendRightUserClient for default surface
++ *   - Selectors:
++ *       3  GetLayerDefaultSurface [w, h] -> [surface_id]
++ *       4  SwapBegin -> [swap_id]
++ *       5  SwapEnd, struct 0x258 (600 bytes):
++ *            +0x38 swap_id
++ *            +0x3c surface_id[3] (3 layers)
++ *            +0x48 src_rect[3] (int32 x, y, w, h)
++ *            +0x90 dst_rect[3] (int32 x, y, w, h)
++ *            +0xc0 enabled layer mask (1 << layer)
++ *            +0xc4 clear layer mask
++ *       6  SwapWait / SwapWaitWithTimeout
++ *       7  GetID -> [0]
++ *       8  GetDisplaySize -> [width, height]
++ *      18  IsMainDisplay -> [1]
++ *      28  GetDotPitch -> [294]
++ *      29  GetDisplayArea -> struct 8B {width, height}
++ *      72  Enable/DisableNotifications [func, refcon, type, 0]
++ *      76  GetDriverInstance -> [0]
++ *      77  GetCurrentAbsoluteTime -> [mach_absolute_time()]
++ *   - VSync notification (type 5): 60 Hz timer sending 6 u64 halves
++ *     (count_lo, count_hi, time_lo, time_hi, 0, 0) via per-type Mach port.
++ */
++#include "SantoniSurface.h"
++
++#if defined(ARM64_BOARD_CONFIG_SANTONI)
++#include <IOKit/IOService.h>
++#include <IOKit/IOUserClient.h>
++#include <IOKit/IOKitKeys.h>
++#include <IOKit/IOLib.h>
++#include <IOKit/IOLocks.h>
++#include <IOKit/IOWorkLoop.h>
++#include <IOKit/IOTimerEventSource.h>
++#include <IOKit/system.h>
++#include <libkern/c++/OSDictionary.h>
++#include <libkern/c++/OSNumber.h>
++#include <pexpert/pexpert.h>
++#include <kern/clock.h>
++#include <sys/proc.h>
++
++extern "C" int santoni_console_muted; /* pexpert/arm/pe_serial.c */
++
++enum {
++	kSantoniFBGetLayerDefaultSurface = 3,
++	kSantoniFBSwapBegin              = 4,
++	kSantoniFBSwapEnd                = 5,
++	kSantoniFBSwapWait               = 6,
++	kSantoniFBGetID                  = 7,
++	kSantoniFBGetDisplaySize         = 8,
++	kSantoniFBIsMainDisplay          = 18,
++	kSantoniFBGetDotPitch            = 28,
++	kSantoniFBGetDisplayArea         = 29,
++	kSantoniFBNotifications          = 72,
++	kSantoniFBGetDriverInstance      = 76,
++	kSantoniFBGetCurrentAbsTime      = 77,
++};
++
++#define SANTONI_FB_SWAP_REC_SIZE         0x258   /* 600 bytes (iOS 10.3.3) */
++#define SANTONI_FB_LAYERS                3
++#define SANTONI_FB_NOTIFY_TYPES          8
++#define SANTONI_FB_NOTIFY_VSYNC          5
++#define SANTONI_FB_VSYNC_US              16667   /* 60 Hz */
++#define SANTONI_FB_DOT_PITCH             294     /* 5.0" 720x1280 Redmi 4X */
++#define SANTONI_FB_FORMAT_BGRA           0x42475241
++#define SANTONI_FB_MAX_NITS              500
++
++class IOMobileFramebuffer : public IOService {
++	OSDeclareDefaultStructors(IOMobileFramebuffer);
++};
++
++OSDefineMetaClassAndStructors(IOMobileFramebuffer, IOService);
++
++class AppleARMBacklight : public IOService {
++	OSDeclareDefaultStructors(AppleARMBacklight);
++
++public:
++	IOReturn setProperties(OSObject *properties) override;
++};
++
++OSDefineMetaClassAndStructors(AppleARMBacklight, IOService);
++
++IOReturn
++AppleARMBacklight::setProperties(OSObject *properties)
++{
++	OSDictionary *d = OSDynamicCast(OSDictionary, properties);
++	OSNumber *n = d ? OSDynamicCast(OSNumber, d->getObject("brightness-nits")) : NULL;
++	if (n != NULL) {
++		setProperty("brightness-nits", n);
++	}
++	return kIOReturnSuccess;
++}
++
++/*
++ * Empty IOAcceleratorES ("sgx"): prevents QuartzCore / CoreAnimation from
++ * stalling 30 seconds polling for an accelerator service before falling back
++ * to software rendering.
++ */
++class IOAcceleratorES : public IOService {
++	OSDeclareDefaultStructors(IOAcceleratorES);
++};
++
++OSDefineMetaClassAndStructors(IOAcceleratorES, IOService);
++
++class IOMobileFramebufferUserClient;
++
++class AppleCLCD : public IOMobileFramebuffer {
++	OSDeclareDefaultStructors(AppleCLCD);
++
++	IOWorkLoop         *fWorkLoop;
++	IOTimerEventSource *fVsync;
++	uint64_t            fVsyncCount;
++
++	static void vsyncFired(OSObject *owner, IOTimerEventSource *sender);
++
++public:
++	uint64_t            fPhys;
++	uint32_t            fWidth, fHeight, fRowBytes;
++	uint32_t            fBpp, fPanelStride;
++	uintptr_t           fPixels;       /* 32-bit BGRA shadow buffer */
++	uintptr_t           fPanelVA;      /* write-combined 24-bit BGR panel */
++	IOMemoryDescriptor *fPanelMem;
++	IOMemoryMap        *fPanelMap;
++	SantoniSurface     *fSurface;
++	IOLock             *fLock;
++	OSArray            *fClients;
++	uint32_t            fSwapID;
++	bool                fConsolePaused;
++
++	bool start(IOService *provider) override;
++	IOReturn newUserClient(task_t owningTask, void *securityID,
++	    UInt32 type, IOUserClient **handler) override;
++	IOReturn setProperties(OSObject *properties) override;
++	void addClient(IOMobileFramebufferUserClient *client);
++	void removeClient(IOMobileFramebufferUserClient *client);
++	void blitPanel();
++	void swap(const uint8_t *rec);
++};
++
++OSDefineMetaClassAndStructors(AppleCLCD, IOMobileFramebuffer);
++
++class IOMobileFramebufferUserClient : public IOUserClient {
++	OSDeclareDefaultStructors(IOMobileFramebufferUserClient);
++
++public:
++	AppleCLCD          *fFB;
++	task_t              fTask;
++	mach_port_t         fPort[SANTONI_FB_NOTIFY_TYPES];
++	io_user_reference_t fFunc[SANTONI_FB_NOTIFY_TYPES];
++	io_user_reference_t fRefcon[SANTONI_FB_NOTIFY_TYPES];
++
++	bool initWithTask(task_t owningTask, void *securityID, UInt32 type) override;
++	bool start(IOService *provider) override;
++	IOReturn clientClose(void) override;
++	IOReturn registerNotificationPort(mach_port_t port, UInt32 type,
++	    io_user_reference_t refCon) override;
++	IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++	    IOExternalMethodDispatch *dispatch, OSObject *target,
++	    void *reference) override;
++	void notify(uint32_t type, const uint64_t *values, uint32_t count);
++};
++
++OSDefineMetaClassAndStructors(IOMobileFramebufferUserClient, IOUserClient);
++
++bool
++AppleCLCD::start(IOService *provider)
++{
++	PE_Video video;
++
++	if (!IOService::start(provider)) {
++		return false;
++	}
++	PE_current_console(&video);
++	fPhys = video.v_baseAddr;
++	fWidth = (uint32_t)video.v_width;
++	fHeight = (uint32_t)video.v_height;
++	fPanelStride = (uint32_t)video.v_rowBytes;
++	if (video.v_depth == 24 || (fPanelStride >= fWidth * 3 && fPanelStride < fWidth * 4)) {
++		fBpp = 3;
++	} else if (video.v_depth == 32 || fPanelStride >= fWidth * 4) {
++		fBpp = 4;
++	} else {
++		IOLog("SANTONI FB: unsupported boot fb depth %lu stride %u width %u\n",
++		    video.v_depth, fPanelStride, fWidth);
++		return false;
++	}
++	if (fPhys == 0 || fWidth == 0 || fHeight == 0 || fPanelStride < fWidth * fBpp) {
++		IOLog("SANTONI FB: no boot framebuffer\n");
++		return false;
++	}
++	fRowBytes = fWidth * 4;
++	fLock = IOLockAlloc();
++	fClients = OSArray::withCapacity(4);
++	fSurface = santoni_surface_create_buffer(fWidth, fHeight, fRowBytes, SANTONI_FB_FORMAT_BGRA);
++	fPixels = fSurface != NULL ? fSurface->kernelAddress() : 0;
++	vm_size_t panelBytes = (vm_size_t)round_page((uint64_t)fPanelStride * fHeight);
++	fPanelMem = IOMemoryDescriptor::withPhysicalAddress(fPhys, panelBytes, kIODirectionInOut);
++	fPanelMap = fPanelMem != NULL ? fPanelMem->map(kIOMapWriteCombineCache) : NULL;
++	fPanelVA = fPanelMap != NULL ? (uintptr_t)fPanelMap->getVirtualAddress() : 0;
++	fWorkLoop = IOWorkLoop::workLoop();
++	if (fLock == NULL || fClients == NULL || fPixels == 0 || fPanelVA == 0 || fWorkLoop == NULL) {
++		IOLog("SANTONI FB: setup failed\n");
++		OSSafeReleaseNULL(fSurface);
++		OSSafeReleaseNULL(fPanelMap);
++		OSSafeReleaseNULL(fPanelMem);
++		OSSafeReleaseNULL(fWorkLoop);
++		return false;
++	}
++	fVsync = IOTimerEventSource::timerEventSource(this, &AppleCLCD::vsyncFired);
++	if (fVsync == NULL || fWorkLoop->addEventSource(fVsync) != kIOReturnSuccess) {
++		IOLog("SANTONI FB: no vsync timer\n");
++		return false;
++	}
++	fVsync->setTimeoutUS(SANTONI_FB_VSYNC_US);
++
++	uint32_t accelOn = 1;
++	(void)PE_parse_boot_argn("santoni_accel", &accelOn, sizeof(accelOn));
++	if (accelOn) {
++		IOAcceleratorES *accel = OSTypeAlloc(IOAcceleratorES);
++		if (accel != NULL && accel->init()) {
++			accel->setName("sgx");
++			if (accel->attach(this)) {
++				accel->registerService();
++				IOLog("SANTONI FB: IOAcceleratorES stub published\n");
++			}
++		}
++		OSSafeReleaseNULL(accel);
++	}
++
++	AppleARMBacklight *bl = OSTypeAlloc(AppleARMBacklight);
++	if (bl != NULL && bl->init()) {
++		bl->setProperty("backlight-control", true);
++		bl->setProperty("brightness-nits", (unsigned long long)200, 32);
++		bl->setProperty("max-nits", (unsigned long long)SANTONI_FB_MAX_NITS, 32);
++		if (bl->attach(this)) {
++			bl->registerService();
++		}
++	}
++	OSSafeReleaseNULL(bl);
++
++	setProperty("external", false);
++	setProperty("DisplayPipePlaneBaseAlignment", 64ULL, 32);
++	setProperty("IOMFBBrightnessLevel", (unsigned long long)(200u << 16), 32);
++	registerService();
++	IOLog("SANTONI FB: AppleCLCD %ux%u %u-bpp panel stride %u at 0x%llx, shadow surface %u\n",
++	    fWidth, fHeight, fBpp * 8, fPanelStride, fPhys, fSurface->id);
++	return true;
++}
++
++IOReturn
++AppleCLCD::newUserClient(task_t owningTask, void *securityID,
++    UInt32 type, IOUserClient **handler)
++{
++	if (type == 3) {
++		return santoni_surface_new_send_right(this, fSurface, owningTask, securityID, handler);
++	}
++	IOMobileFramebufferUserClient *uc = OSTypeAlloc(IOMobileFramebufferUserClient);
++	if (uc == NULL || !uc->initWithTask(owningTask, securityID, type)) {
++		OSSafeReleaseNULL(uc);
++		return kIOReturnNoMemory;
++	}
++	if (!uc->attach(this) || !uc->start(this)) {
++		uc->detach(this);
++		uc->release();
++		return kIOReturnError;
++	}
++	*handler = uc;
++	return kIOReturnSuccess;
++}
++
++IOReturn
++AppleCLCD::setProperties(OSObject *properties)
++{
++	OSDictionary *d = OSDynamicCast(OSDictionary, properties);
++	OSNumber *n = d ? OSDynamicCast(OSNumber, d->getObject("IOMFBBrightnessLevel")) : NULL;
++	if (n != NULL) {
++		setProperty("IOMFBBrightnessLevel", n);
++		return kIOReturnSuccess;
++	}
++	return kIOReturnUnsupported;
++}
++
++void
++AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
++{
++	AppleCLCD *fb = (AppleCLCD *)owner;
++	uint64_t now = mach_absolute_time();
++	uint64_t count = ++fb->fVsyncCount;
++	uint64_t values[6] = {
++		(uint32_t)count, (uint32_t)(count >> 32),
++		(uint32_t)now,   (uint32_t)(now >> 32),
++		0, 0,
++	};
++
++	IOLockLock(fb->fLock);
++	for (unsigned int i = 0; i < fb->fClients->getCount(); i++) {
++		IOMobileFramebufferUserClient *client =
++		    (IOMobileFramebufferUserClient *)fb->fClients->getObject(i);
++		client->notify(SANTONI_FB_NOTIFY_VSYNC, values, 6);
++	}
++	IOLockUnlock(fb->fLock);
++	sender->setTimeoutUS(SANTONI_FB_VSYNC_US);
++}
++
++void
++AppleCLCD::addClient(IOMobileFramebufferUserClient *client)
++{
++	IOLockLock(fLock);
++	fClients->setObject(client);
++	IOLockUnlock(fLock);
++}
++
++void
++AppleCLCD::removeClient(IOMobileFramebufferUserClient *client)
++{
++	IOLockLock(fLock);
++	unsigned int i = fClients->getNextIndexOfObject(client, 0);
++	if (i != (unsigned int)-1) {
++		fClients->removeObject(i);
++	}
++	IOLockUnlock(fLock);
++}
++
++/*
++ * Fast-pack 32-bit BGRA shadow buffer into 24-bit BGR panel memory
++ * (4 pixels -> 3 aligned 32-bit stores into write-combined RAM).
++ */
++void
++AppleCLCD::blitPanel()
++{
++	if (fPanelVA == 0 || fPixels == 0) {
++		return;
++	}
++	const uint8_t *src = (const uint8_t *)fPixels;
++	if (fBpp == 4) {
++		for (uint32_t y = 0; y < fHeight; y++) {
++			memcpy((void *)(fPanelVA + (uint64_t)y * fPanelStride),
++			    src + (uint64_t)y * fRowBytes, (size_t)fWidth * 4);
++		}
++		__asm__ volatile("dsb sy" ::: "memory");
++		return;
++	}
++	for (uint32_t y = 0; y < fHeight; y++) {
++		const uint32_t *in = (const uint32_t *)(src + (uint64_t)y * fRowBytes);
++		uint8_t *out8 = (uint8_t *)(fPanelVA + (uint64_t)y * fPanelStride);
++		uint32_t x = 0;
++		if (((uintptr_t)out8 & 3) == 0) {
++			uint32_t *out32 = (uint32_t *)out8;
++			for (; x + 4 <= fWidth; x += 4) {
++				uint32_t p0 = in[x + 0];
++				uint32_t p1 = in[x + 1];
++				uint32_t p2 = in[x + 2];
++				uint32_t p3 = in[x + 3];
++				out32[0] = (p0 & 0x00ffffffu) | ((p1 & 0x000000ffu) << 24);
++				out32[1] = ((p1 >> 8) & 0x0000ffffu) | ((p2 & 0x0000ffffu) << 16);
++				out32[2] = ((p2 >> 16) & 0x000000ffu) | ((p3 & 0x00ffffffu) << 8);
++				out32 += 3;
++			}
++			out8 = (uint8_t *)out32;
++		}
++		for (; x < fWidth; x++) {
++			uint32_t p = in[x];
++			out8[0] = (uint8_t)p;
++			out8[1] = (uint8_t)(p >> 8);
++			out8[2] = (uint8_t)(p >> 16);
++			out8 += 3;
++		}
++	}
++	__asm__ volatile("dsb sy" ::: "memory");
++}
++
++static uint32_t
++get32(const uint8_t *p, uint32_t off)
++{
++	uint32_t v;
++	memcpy(&v, p + off, 4);
++	return v;
++}
++
++static uint32_t santoni_fb_swaps_logged;
++
++void
++AppleCLCD::swap(const uint8_t *rec)
++{
++	uint32_t mask = get32(rec, 0xc0);
++	bool drew = false;
++
++	if (!fConsolePaused) {
++		int keep_console = 0;
++		fConsolePaused = true;
++		(void)PE_parse_boot_argn("santoni_fb_console", &keep_console, sizeof(keep_console));
++		if (keep_console == 0) {
++			IOLog("SANTONI FB: first GUI swap, muting kernel text console\n");
++			santoni_console_muted = 1;
++		}
++	}
++
++	for (uint32_t layer = 0; layer < SANTONI_FB_LAYERS; layer++) {
++		uint32_t id = get32(rec, 0x3c + 4 * layer);
++		const uint8_t *src_r = rec + 0x48 + 16 * layer;
++		const uint8_t *dst_r = rec + 0x90 + 16 * layer;
++		int32_t sx = (int32_t)get32(src_r, 0), sy = (int32_t)get32(src_r, 4);
++		int32_t dx = (int32_t)get32(dst_r, 0), dy = (int32_t)get32(dst_r, 4);
++		int32_t w  = (int32_t)get32(dst_r, 8), h  = (int32_t)get32(dst_r, 12);
++
++		if (!(mask & (1u << layer)) || id == 0) {
++			continue;
++		}
++		SantoniSurface *s = santoni_surface_copy(id);
++		if (santoni_fb_swaps_logged < 12) {
++			santoni_fb_swaps_logged++;
++			IOLog("SANTONI FB: swap %u layer %u surf %u %ux%u fmt 0x%x bpr %u src %d,%d %ux%u dst %d,%d %dx%d\n",
++			    get32(rec, 0x38), layer, id, s ? s->width : 0, s ? s->height : 0,
++			    s ? s->pixelFormat : 0, s ? s->bytesPerRow : 0,
++			    sx, sy, get32(src_r, 8), get32(src_r, 12), dx, dy, w, h);
++		}
++		if (s == NULL) {
++			continue;
++		}
++		if (s == fSurface) {
++			drew = true;
++			s->release();
++			continue;
++		}
++		uintptr_t src = s->kernelAddress();
++		uint32_t bpe = s->bytesPerElement ? s->bytesPerElement : 4;
++		if (w <= 0 || h <= 0) {
++			w = (int32_t)s->width;
++			h = (int32_t)s->height;
++		}
++		if (sx < 0) { sx = 0; }
++		if (sy < 0) { sy = 0; }
++		if (dx < 0) { dx = 0; }
++		if (dy < 0) { dy = 0; }
++		if (w > (int32_t)s->width - sx)  { w = (int32_t)s->width - sx; }
++		if (h > (int32_t)s->height - sy) { h = (int32_t)s->height - sy; }
++		if (w > (int32_t)fWidth - dx)    { w = (int32_t)fWidth - dx; }
++		if (h > (int32_t)fHeight - dy)   { h = (int32_t)fHeight - dy; }
++		uint64_t last = (w > 0 && h > 0) ?
++		    ((uint64_t)s->offset + (uint64_t)(sy + h - 1) * s->bytesPerRow + (uint64_t)(sx + w) * 4) : 0;
++		if (w <= 0 || h <= 0 || s->elementWidth != 1 || s->elementHeight != 1 ||
++		    s->memory == NULL || last > s->memory->getLength()) {
++			src = 0;
++		}
++		if (src != 0 && bpe == 4) {
++			for (int32_t y = 0; y < h; y++) {
++				memcpy((void *)(fPixels + (uint64_t)(dy + y) * fRowBytes + (uint64_t)dx * 4),
++				    (const void *)(src + s->offset + (uint64_t)(sy + y) * s->bytesPerRow + (uint64_t)sx * 4),
++				    (size_t)w * 4);
++			}
++			drew = true;
++		}
++		s->release();
++	}
++	if (drew || mask != 0) {
++		blitPanel();
++	}
++}
++
++bool
++IOMobileFramebufferUserClient::initWithTask(task_t owningTask, void *securityID, UInt32 type)
++{
++	if (!IOUserClient::initWithTask(owningTask, securityID, type)) {
++		return false;
++	}
++	fFB = NULL;
++	fTask = owningTask;
++	bzero(fPort, sizeof(fPort));
++	bzero(fFunc, sizeof(fFunc));
++	bzero(fRefcon, sizeof(fRefcon));
++	return true;
++}
++
++bool
++IOMobileFramebufferUserClient::start(IOService *provider)
++{
++	fFB = OSDynamicCast(AppleCLCD, provider);
++	if (fFB == NULL || !IOUserClient::start(provider)) {
++		return false;
++	}
++	fFB->addClient(this);
++	return true;
++}
++
++IOReturn
++IOMobileFramebufferUserClient::clientClose(void)
++{
++	if (fFB != NULL) {
++		fFB->removeClient(this);
++		mach_port_t old[SANTONI_FB_NOTIFY_TYPES];
++		IOLockLock(fFB->fLock);
++		for (uint32_t i = 0; i < SANTONI_FB_NOTIFY_TYPES; i++) {
++			old[i] = fPort[i];
++			fPort[i] = MACH_PORT_NULL;
++			fFunc[i] = 0;
++		}
++		IOLockUnlock(fFB->fLock);
++		for (uint32_t i = 0; i < SANTONI_FB_NOTIFY_TYPES; i++) {
++			if (old[i] != MACH_PORT_NULL) {
++				releaseNotificationPort(old[i]);
++			}
++		}
++	}
++	terminate();
++	return kIOReturnSuccess;
++}
++
++IOReturn
++IOMobileFramebufferUserClient::registerNotificationPort(mach_port_t port, UInt32 type,
++    __unused io_user_reference_t refCon)
++{
++	if (type >= SANTONI_FB_NOTIFY_TYPES) {
++		return kIOReturnBadArgument;
++	}
++	IOLockLock(fFB->fLock);
++	mach_port_t old = fPort[type];
++	fPort[type] = port;
++	IOLockUnlock(fFB->fLock);
++	if (old != MACH_PORT_NULL) {
++		releaseNotificationPort(old);
++	}
++	return kIOReturnSuccess;
++}
++
++/* Called with fFB->fLock held. */
++void
++IOMobileFramebufferUserClient::notify(uint32_t type, const uint64_t *values, uint32_t count)
++{
++	OSAsyncReference64 ref;
++
++	if (type >= SANTONI_FB_NOTIFY_TYPES || fFunc[type] == 0 || fPort[type] == MACH_PORT_NULL) {
++		return;
++	}
++	bzero(ref, sizeof(ref));
++	setAsyncReference64(ref, fPort[type], (mach_vm_address_t)fFunc[type], fRefcon[type], fTask);
++	sendAsyncResult64WithOptions(ref, kIOReturnSuccess, (io_user_reference_t *)values, count,
++	    kIOUserNotifyOptionCanDrop);
++}
++
++static uint64_t santoni_fb_logged;
++
++IOReturn
++IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++    __unused IOExternalMethodDispatch *dispatch, __unused OSObject *target,
++    __unused void *reference)
++{
++	IOReturn ret = kIOReturnSuccess;
++	uint64_t out[2] = { 0, 0 };
++	uint32_t outCount = 0;
++	bool wroteStruct = false;
++
++	switch (selector) {
++	case kSantoniFBGetLayerDefaultSurface:
++		out[0] = fFB->fSurface != NULL ? fFB->fSurface->id : 0;
++		outCount = 1;
++		break;
++	case kSantoniFBSwapBegin:
++		IOLockLock(fFB->fLock);
++		out[0] = ++fFB->fSwapID;
++		IOLockUnlock(fFB->fLock);
++		outCount = 1;
++		break;
++	case kSantoniFBSwapEnd: {
++		uint8_t rec[SANTONI_FB_SWAP_REC_SIZE];
++		if (args->structureInputDescriptor != NULL ||
++		    args->structureInputSize < SANTONI_FB_SWAP_REC_SIZE) {
++			ret = kIOReturnBadArgument;
++			break;
++		}
++		memcpy(rec, args->structureInput, sizeof(rec));
++		fFB->swap(rec);
++		break;
++	}
++	case kSantoniFBGetID:
++	case kSantoniFBGetDriverInstance:
++		out[0] = 0;
++		outCount = 1;
++		break;
++	case kSantoniFBGetDisplaySize:
++		out[0] = fFB->fWidth;
++		out[1] = fFB->fHeight;
++		outCount = 2;
++		break;
++	case kSantoniFBIsMainDisplay:
++		out[0] = 1;
++		outCount = 1;
++		break;
++	case kSantoniFBGetDotPitch:
++		out[0] = SANTONI_FB_DOT_PITCH;
++		outCount = 1;
++		break;
++	case kSantoniFBGetDisplayArea:
++		if (args->structureOutput != NULL && args->structureOutputSize >= 8) {
++			uint32_t area[2] = { fFB->fWidth, fFB->fHeight };
++			memcpy(args->structureOutput, area, sizeof(area));
++			args->structureOutputSize = sizeof(area);
++			wroteStruct = true;
++		}
++		break;
++	case kSantoniFBGetCurrentAbsTime:
++		out[0] = mach_absolute_time();
++		outCount = 1;
++		break;
++	case kSantoniFBNotifications:
++		if (args->scalarInputCount >= 3 && args->scalarInput[2] < SANTONI_FB_NOTIFY_TYPES) {
++			uint32_t type = (uint32_t)args->scalarInput[2];
++			IOLockLock(fFB->fLock);
++			fFunc[type] = args->scalarInput[0];
++			fRefcon[type] = args->scalarInput[1];
++			IOLockUnlock(fFB->fLock);
++			char name[32];
++			proc_selfname(name, sizeof(name));
++			IOLog("SANTONI FB: %s notify type %u %s\n", name, type,
++			    args->scalarInput[0] ? "on" : "off");
++		}
++		break;
++	case kSantoniFBSwapWait:
++	default:
++		break;
++	}
++
++	for (uint32_t i = 0; i < args->scalarOutputCount; i++) {
++		args->scalarOutput[i] = i < outCount ? out[i] : 0;
++	}
++	if (!wroteStruct && args->structureOutputDescriptor == NULL && args->structureOutput != NULL) {
++		bzero(args->structureOutput, args->structureOutputSize);
++	}
++	if (selector >= 64 || !(santoni_fb_logged & (1ULL << selector))) {
++		if (selector < 64) {
++			santoni_fb_logged |= 1ULL << selector;
++		}
++		char name[32];
++		proc_selfname(name, sizeof(name));
++		IOLog("SANTONI FB: %s sel %u in %u/%u out %u/%u -> 0x%x\n", name, selector,
++		    args->scalarInputCount, args->structureInputSize,
++		    args->scalarOutputCount, args->structureOutputSize, ret);
++	}
++	return ret;
++}
++#endif /* ARM64_BOARD_CONFIG_SANTONI */
+diff --git a/iokit/Kernel/SantoniKeyStore.cpp b/iokit/Kernel/SantoniKeyStore.cpp
+index 13ff941..62f2eba 100644
+--- a/iokit/Kernel/SantoniKeyStore.cpp
++++ b/iokit/Kernel/SantoniKeyStore.cpp
+@@ -192,10 +192,27 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
+ 		break;
+ 	}
+ 
+-	char name[32];
+-	proc_selfname(name, sizeof(name));
+-	IOLog("SANTONI AKS: %s sel %u arg0 %llu in %u/%u out %u/%u -> 0x%x\n",
+-	    name, selector, arg0, in_scalars, in_struct, out_scalars, out_struct, ret);
++	static uint64_t aks_logged_lo, aks_logged_hi;
++	bool should_log = false;
++	if (selector < 64) {
++		if (!(aks_logged_lo & (1ULL << selector))) {
++			aks_logged_lo |= (1ULL << selector);
++			should_log = true;
++		}
++	} else if (selector < 128) {
++		if (!(aks_logged_hi & (1ULL << (selector - 64)))) {
++			aks_logged_hi |= (1ULL << (selector - 64));
++			should_log = true;
++		}
++	} else {
++		should_log = true;
++	}
++	if (should_log) {
++		char name[32];
++		proc_selfname(name, sizeof(name));
++		IOLog("SANTONI AKS: %s sel %u arg0 %llu in %u/%u out %u/%u -> 0x%x\n",
++		    name, selector, arg0, in_scalars, in_struct, out_scalars, out_struct, ret);
++	}
+ 	return ret;
+ }
+ #endif /* ARM64_BOARD_CONFIG_SANTONI */
+diff --git a/iokit/Kernel/SantoniPlatformExpert.cpp b/iokit/Kernel/SantoniPlatformExpert.cpp
+index 5b6adf2..d781bd4 100644
+--- a/iokit/Kernel/SantoniPlatformExpert.cpp
++++ b/iokit/Kernel/SantoniPlatformExpert.cpp
+@@ -56,5 +56,11 @@ SantoniPlatformExpert::processTopLevel(IORegistryEntry *root)
+ 		cpus->release();
+ 	}
+ 	createNubs(this, IODTFindMatchingEntries(root, kIODTExclusive, excludeList()));
++
++	IORegistryEntry *armio = root->childFromPath("arm-io", gIODTPlane);
++	if (armio != NULL) {
++		createNubs(this, IODTFindMatchingEntries(armio, kIODTExclusive, "('gic')"));
++		armio->release();
++	}
+ }
+ #endif /* ARM64_BOARD_CONFIG_SANTONI */
+diff --git a/iokit/Kernel/SantoniSurface.cpp b/iokit/Kernel/SantoniSurface.cpp
+new file mode 100644
+index 0000000..27f284a
+--- /dev/null
++++ b/iokit/Kernel/SantoniSurface.cpp
+@@ -0,0 +1,1370 @@
++/*
++ * Built-in IOSurface (IOCoreSurfaceRoot) for SANTONI matching iOS 10.3.3 (14G60).
++ *
++ * Verified directly from iOS 10.3.3 IOSurface.framework:
++ *   - Service name: IOCoreSurfaceRoot
++ *   - IOServiceOpen(root, task, 0)          -> IOSurfaceRootUserClient
++ *   - IOServiceOpen(root, task, surface_id) -> IOSurfaceSendRightUserClient
++ *   - IOSurfaceLookupFromMachPort(port) calls IOConnectCallMethod(port, sel=0,
++ *     structOut=0x3c8) on the IOSurfaceSendRightUserClient, which maps the
++ *     surface into current_task()'s IOSurfaceRootUserClient so mappings
++ *     survive IOServiceClose(port).
++ *   - IOSurfaceLockResult is 0x3c8 (968) bytes: 0x48-byte header + 32 * 0x1c planes.
++ *   - Shared state page (4 KiB, mapped read-only):
++ *       +0x00 u16 accel_id, u16 accel_sub_id
++ *       +0x04 u32 seed
++ *       +0x0c u32 use_count (IsInUse checks != 0)
++ *       +0x10 u32 values_seed
++ *       +0x14 u32 ycbcr_matrix
++ *       +0x18 u32 values_size
++ *       +0x20 u8  bulk_attachments[0x40]
++ *   - Selectors on IOSurfaceRootUserClient:
++ *       0  Create (plist in -> 0x3c8 out)
++ *       1  Release (scalar [id])
++ *       2  Lock (struct 12B {id, opts, pad} -> 0x3c8 out)
++ *       3  Unlock (struct 12B {id, opts, pad} -> 4B seed out)
++ *       4  Lookup (scalar [id] -> 0x3c8 out)
++ *       5  SetYCbCrMatrix (scalars [id, matrix])
++ *       6  WrapClientImage (struct 0x20 -> 0x3c8 out)
++ *       7  WrapClientMemory (scalars [addr, size] -> 0x3c8 out)
++ *       9  SetValue, 10 CopyValue/CopyAllValues, 11 RemoveValue
++ *       12 BindAccel (scalars [id, accel_id, sub_id])
++ *       13 Limits (0x14 = 20B out: offset_mask, bpr_mask, max_bpr, max_w, max_h)
++ *       14 IncrementUseCount (scalar [id])
++ *       15 DecrementUseCount (scalar [id])
++ *       20 SetPurgeable (scalars [id, state] -> [old_state])
++ *       21 SetTiled, 22 IsTiled, 24 GetTileFormat
++ *       26 SetBulkAttachments (struct 0x58: 0x40 data, +0x40 size, +0x48 mask, +0x50 id)
++ */
++#include "SantoniSurface.h"
++
++#if defined(ARM64_BOARD_CONFIG_SANTONI)
++#include <IOKit/IOService.h>
++#include <IOKit/IOUserClient.h>
++#include <IOKit/IOKitKeys.h>
++#include <IOKit/IOLib.h>
++#include <IOKit/IOLocks.h>
++#include <IOKit/system.h>
++#include <libkern/OSAtomic.h>
++#include <libkern/c++/OSArray.h>
++#include <libkern/c++/OSDictionary.h>
++#include <libkern/c++/OSNumber.h>
++#include <libkern/c++/OSSerialize.h>
++#include <libkern/c++/OSString.h>
++#include <libkern/c++/OSUnserialize.h>
++#include <kern/task.h>
++#include <sys/proc.h>
++
++enum {
++	kSantoniSurfCreate             = 0,
++	kSantoniSurfRelease            = 1,
++	kSantoniSurfLock               = 2,
++	kSantoniSurfUnlock             = 3,
++	kSantoniSurfLookup             = 4,
++	kSantoniSurfSetYCbCrMatrix     = 5,
++	kSantoniSurfWrapClientImage    = 6,
++	kSantoniSurfWrapClientMemory   = 7,
++	kSantoniSurfSetValue           = 9,
++	kSantoniSurfCopyValue          = 10,
++	kSantoniSurfRemoveValue        = 11,
++	kSantoniSurfBindAccel          = 12,
++	kSantoniSurfLimits             = 13,
++	kSantoniSurfIncrementUse       = 14,
++	kSantoniSurfDecrementUse       = 15,
++	kSantoniSurfSetPurgeable       = 20,
++	kSantoniSurfSetTiled           = 21,
++	kSantoniSurfIsTiled            = 22,
++	kSantoniSurfGetTileFormat      = 24,
++	kSantoniSurfSetBulkAttachments = 26,
++};
++
++#define SANTONI_SURF_RESULT_SIZE        0x3c8   /* 968 bytes (iOS 10.3.3) */
++#define SANTONI_SURF_MAX_ID             4096
++#define SANTONI_SURF_MAX_DIM            16384
++#define SANTONI_SURF_MAX_ALLOC          (128u << 20)
++#define SANTONI_SURF_MAX_PROPS          (64u << 10)
++#define SANTONI_SURF_ROW_ALIGN          64
++#define SANTONI_SURF_WIRED_MAX          (768ull << 20)
++
++/* Shared read-only state page offsets (verified from iOS 10.3.3 IOSurface.framework). */
++#define SANTONI_SURF_STATE_ACCEL        0x00    /* u16 accel_id, u16 sub_id */
++#define SANTONI_SURF_STATE_SEED         0x04    /* u32 pixel seed */
++#define SANTONI_SURF_STATE_USECOUNT     0x0c    /* u32 global use count */
++#define SANTONI_SURF_STATE_VSEED        0x10    /* u32 values seed */
++#define SANTONI_SURF_STATE_YCBCR        0x14    /* u32 YCbCr matrix */
++#define SANTONI_SURF_STATE_VSIZE        0x18    /* u32 values serialized size */
++#define SANTONI_SURF_STATE_BULK         0x20    /* 0x40 bytes bulk attachments */
++#define SANTONI_SURF_BULK_SIZE          0x40
++
++#define kIOSurfaceLockReadOnly          0x1
++
++class IOSurfaceRootUserClient;
++
++static IOLock          *santoni_surf_lock;
++static SantoniSurface  *santoni_surf_table[SANTONI_SURF_MAX_ID];
++static uint32_t         santoni_surf_users[SANTONI_SURF_MAX_ID];
++static uint32_t         santoni_surf_next_id = 1;
++static uint32_t         santoni_surf_creates_logged;
++static uint64_t         santoni_surf_wired;
++static OSArray         *santoni_root_clients;
++
++OSDefineMetaClassAndStructors(SantoniSurface, OSObject);
++
++bool
++SantoniSurface::init()
++{
++	if (!OSObject::init()) {
++		return false;
++	}
++	id = 0;
++	width = height = bytesPerRow = offset = pixelFormat = allocSize = 0;
++	bytesPerElement = 0;
++	elementWidth = elementHeight = 1;
++	cacheMode = planeCount = parentID = 0;
++	bzero(planes, sizeof(planes));
++	memory = NULL;
++	mapCache = kIOMapDefaultCache;
++	state = NULL;
++	kernelMap = NULL;
++	values = NULL;
++	purgeable = 0;
++	wrapDelta = 0;
++	wrapped = false;
++	return true;
++}
++
++void
++SantoniSurface::free()
++{
++	if (OSDynamicCast(IOBufferMemoryDescriptor, memory) != NULL) {
++		OSAddAtomic64(-(SInt64)allocSize, (volatile SInt64 *)&santoni_surf_wired);
++	}
++	OSSafeReleaseNULL(kernelMap);
++	OSSafeReleaseNULL(values);
++	if (wrapped && memory != NULL) {
++		memory->complete();
++	}
++	OSSafeReleaseNULL(memory);
++	OSSafeReleaseNULL(state);
++	OSObject::free();
++}
++
++uintptr_t
++SantoniSurface::kernelAddress()
++{
++	IOBufferMemoryDescriptor *buffer = OSDynamicCast(IOBufferMemoryDescriptor, memory);
++	if (buffer != NULL) {
++		return (uintptr_t)buffer->getBytesNoCopy();
++	}
++	IOLockLock(santoni_surf_lock);
++	if (kernelMap == NULL && memory != NULL) {
++		kernelMap = memory->map(wrapped ? kIOMapDefaultCache : kIOMapWriteCombineCache);
++	}
++	IOLockUnlock(santoni_surf_lock);
++	return kernelMap != NULL ? (uintptr_t)kernelMap->getVirtualAddress() + wrapDelta : 0;
++}
++
++static void
++santoni_surf_init_lock(void)
++{
++	if (santoni_surf_lock == NULL) {
++		IOLock *lock = IOLockAlloc();
++		if (!OSCompareAndSwapPtr(NULL, lock, (void * volatile *)&santoni_surf_lock)) {
++			IOLockFree(lock);
++		}
++	}
++}
++
++static uint32_t *
++santoni_state32(SantoniSurface *s, uint32_t off)
++{
++	return (uint32_t *)((uint8_t *)s->state->getBytesNoCopy() + off);
++}
++
++static bool
++santoni_surf_insert_locked(SantoniSurface *s)
++{
++	for (uint32_t n = 0; n < SANTONI_SURF_MAX_ID - 1; n++) {
++		uint32_t id = santoni_surf_next_id;
++		santoni_surf_next_id = id + 1 < SANTONI_SURF_MAX_ID ? id + 1 : 1;
++		if (santoni_surf_table[id] == NULL) {
++			s->id = id;
++			s->retain();
++			santoni_surf_table[id] = s;
++			santoni_surf_users[id] = 1;
++			return true;
++		}
++	}
++	return false;
++}
++
++static bool
++santoni_surf_get(SantoniSurface *s)
++{
++	bool ok = true;
++	IOLockLock(santoni_surf_lock);
++	if (santoni_surf_table[s->id] == s) {
++		santoni_surf_users[s->id]++;
++	} else if (santoni_surf_table[s->id] == NULL) {
++		s->retain();
++		santoni_surf_table[s->id] = s;
++		santoni_surf_users[s->id] = 1;
++	} else {
++		ok = false;
++	}
++	IOLockUnlock(santoni_surf_lock);
++	return ok;
++}
++
++static void
++santoni_surf_put(SantoniSurface *s)
++{
++	bool drop = false;
++	IOLockLock(santoni_surf_lock);
++	if (santoni_surf_table[s->id] == s && --santoni_surf_users[s->id] == 0) {
++		santoni_surf_table[s->id] = NULL;
++		drop = true;
++	}
++	IOLockUnlock(santoni_surf_lock);
++	if (drop) {
++		s->release();
++	}
++}
++
++SantoniSurface *
++santoni_surface_copy(uint32_t id)
++{
++	SantoniSurface *s = NULL;
++	if (id == 0 || id >= SANTONI_SURF_MAX_ID || santoni_surf_lock == NULL) {
++		return NULL;
++	}
++	IOLockLock(santoni_surf_lock);
++	s = santoni_surf_table[id];
++	if (s != NULL) {
++		s->retain();
++	}
++	IOLockUnlock(santoni_surf_lock);
++	return s;
++}
++
++static SantoniSurface *
++santoni_surf_alloc(void)
++{
++	santoni_surf_init_lock();
++	SantoniSurface *s = OSTypeAlloc(SantoniSurface);
++	if (s == NULL || !s->init()) {
++		OSSafeReleaseNULL(s);
++		return NULL;
++	}
++	s->state = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
++	    kIODirectionInOut | kIOMemoryKernelUserShared, page_size, page_size);
++	if (s->state == NULL) {
++		s->release();
++		return NULL;
++	}
++	bzero(s->state->getBytesNoCopy(), page_size);
++	return s;
++}
++
++static bool
++santoni_surf_publish(SantoniSurface *s)
++{
++	bool ok;
++	IOLockLock(santoni_surf_lock);
++	ok = santoni_surf_insert_locked(s);
++	IOLockUnlock(santoni_surf_lock);
++	return ok;
++}
++
++SantoniSurface *
++santoni_surface_create_buffer(uint32_t width, uint32_t height, uint32_t bytesPerRow,
++    uint32_t pixelFormat)
++{
++	SantoniSurface *s = santoni_surf_alloc();
++	if (s == NULL) {
++		return NULL;
++	}
++	s->width = width;
++	s->height = height;
++	s->bytesPerRow = bytesPerRow;
++	s->bytesPerElement = 4;
++	s->elementWidth = s->elementHeight = 1;
++	s->pixelFormat = pixelFormat;
++	s->allocSize = (uint32_t)round_page((uint64_t)bytesPerRow * height);
++	IOBufferMemoryDescriptor *mem = NULL;
++	if (s->allocSize != 0 &&
++	    (uint64_t)OSAddAtomic64(s->allocSize, (volatile SInt64 *)&santoni_surf_wired) +
++	    s->allocSize <= SANTONI_SURF_WIRED_MAX) {
++		mem = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
++		    kIODirectionInOut | kIOMemoryKernelUserShared, s->allocSize, page_size);
++	}
++	if (mem == NULL) {
++		OSAddAtomic64(-(SInt64)s->allocSize, (volatile SInt64 *)&santoni_surf_wired);
++		s->release();
++		return NULL;
++	}
++	bzero(mem->getBytesNoCopy(), s->allocSize);
++	s->memory = mem;
++	s->mapCache = kIOMapDefaultCache;
++	if (!santoni_surf_publish(s)) {
++		s->release();
++		return NULL;
++	}
++	return s;
++}
++
++static uint32_t
++santoni_dict_u32(OSDictionary *dict, const char *key, uint32_t def)
++{
++	OSNumber *n = OSDynamicCast(OSNumber, dict->getObject(key));
++	return n != NULL ? n->unsigned32BitValue() : def;
++}
++
++static uint32_t
++santoni_div_up(uint32_t a, uint32_t b)
++{
++	return b > 1 ? (a + b - 1) / b : a;
++}
++
++static uint32_t
++santoni_row_bytes(uint32_t width, uint32_t ew, uint32_t bpe)
++{
++	uint64_t row = (uint64_t)santoni_div_up(width, ew) * bpe;
++	return (uint32_t)((row + SANTONI_SURF_ROW_ALIGN - 1) & ~(uint64_t)(SANTONI_SURF_ROW_ALIGN - 1));
++}
++
++static IOReturn
++santoni_surf_layout(SantoniSurface *s, OSDictionary *props)
++{
++	uint64_t end;
++
++	s->width = santoni_dict_u32(props, "IOSurfaceWidth", 0);
++	s->height = santoni_dict_u32(props, "IOSurfaceHeight", 0);
++	s->bytesPerElement = (uint16_t)santoni_dict_u32(props, "IOSurfaceBytesPerElement", 4);
++	s->elementWidth = (uint8_t)santoni_dict_u32(props, "IOSurfaceElementWidth", 1);
++	s->elementHeight = (uint8_t)santoni_dict_u32(props, "IOSurfaceElementHeight", 1);
++	s->pixelFormat = santoni_dict_u32(props, "IOSurfacePixelFormat", 0);
++	s->cacheMode = santoni_dict_u32(props, "IOSurfaceCacheMode", 0);
++	s->offset = santoni_dict_u32(props, "IOSurfaceOffset", 0);
++	if (s->width > SANTONI_SURF_MAX_DIM || s->height > SANTONI_SURF_MAX_DIM ||
++	    s->bytesPerElement > 64 || s->elementWidth == 0 || s->elementHeight == 0) {
++		return kIOReturnBadArgument;
++	}
++	s->bytesPerRow = santoni_dict_u32(props, "IOSurfaceBytesPerRow",
++	    santoni_row_bytes(s->width, s->elementWidth, s->bytesPerElement));
++	if (s->bytesPerRow < (uint64_t)santoni_div_up(s->width, s->elementWidth) * s->bytesPerElement) {
++		return kIOReturnBadArgument;
++	}
++	end = (uint64_t)s->offset + (uint64_t)s->bytesPerRow * santoni_div_up(s->height, s->elementHeight);
++
++	OSArray *planes = OSDynamicCast(OSArray, props->getObject("IOSurfacePlaneInfo"));
++	s->planeCount = 0;
++	if (planes != NULL) {
++		uint64_t next = s->offset;
++		if (planes->getCount() > SANTONI_SURFACE_MAX_PLANES) {
++			return kIOReturnBadArgument;
++		}
++		for (unsigned int i = 0; i < planes->getCount(); i++) {
++			OSDictionary *pd = OSDynamicCast(OSDictionary, planes->getObject(i));
++			struct santoni_surface_plane *p = &s->planes[i];
++			if (pd == NULL) {
++				return kIOReturnBadArgument;
++			}
++			p->width = santoni_dict_u32(pd, "IOSurfacePlaneWidth", s->width);
++			p->height = santoni_dict_u32(pd, "IOSurfacePlaneHeight", s->height);
++			p->bytesPerElement = (uint16_t)santoni_dict_u32(pd, "IOSurfacePlaneBytesPerElement", 1);
++			p->elementWidth = (uint8_t)santoni_dict_u32(pd, "IOSurfacePlaneElementWidth", 1);
++			p->elementHeight = (uint8_t)santoni_dict_u32(pd, "IOSurfacePlaneElementHeight", 1);
++			if (p->width > SANTONI_SURF_MAX_DIM || p->height > SANTONI_SURF_MAX_DIM ||
++			    p->bytesPerElement > 64 || p->elementWidth == 0 || p->elementHeight == 0) {
++				return kIOReturnBadArgument;
++			}
++			p->bytesPerRow = santoni_dict_u32(pd, "IOSurfacePlaneBytesPerRow",
++			    santoni_row_bytes(p->width, p->elementWidth, p->bytesPerElement));
++			p->offset = santoni_dict_u32(pd, "IOSurfacePlaneOffset", (uint32_t)next);
++			p->size = santoni_dict_u32(pd, "IOSurfacePlaneSize",
++			    p->bytesPerRow * santoni_div_up(p->height, p->elementHeight));
++			next = round_page((uint64_t)p->offset + p->size);
++			if ((uint64_t)p->offset + p->size > end) {
++				end = (uint64_t)p->offset + p->size;
++			}
++		}
++		s->planeCount = planes->getCount();
++	}
++
++	uint64_t alloc = santoni_dict_u32(props, "IOSurfaceAllocSize", 0);
++	if (alloc < end) {
++		alloc = end;
++	}
++	alloc = round_page(alloc);
++	if (alloc == 0 || alloc > SANTONI_SURF_MAX_ALLOC) {
++		return kIOReturnNoMemory;
++	}
++	s->allocSize = (uint32_t)alloc;
++	return kIOReturnSuccess;
++}
++
++static void
++put32(uint8_t *p, uint32_t off, uint32_t v)
++{
++	memcpy(p + off, &v, 4);
++}
++
++static void
++put64(uint8_t *p, uint32_t off, uint64_t v)
++{
++	memcpy(p + off, &v, 8);
++}
++
++static IOReturn
++santoni_struct_out(IOExternalMethodArguments *args, const void *buf, uint32_t len)
++{
++	if (args->structureOutputDescriptor != NULL) {
++		IOMemoryDescriptor *out = args->structureOutputDescriptor;
++		if (len > out->getLength()) {
++			return kIOReturnNoSpace;
++		}
++		IOReturn ret = out->prepare();
++		if (ret != kIOReturnSuccess) {
++			return ret;
++		}
++		out->writeBytes(0, buf, len);
++		out->complete();
++		args->structureOutputDescriptorSize = len;
++		return kIOReturnSuccess;
++	}
++	if (args->structureOutput == NULL || len > args->structureOutputSize) {
++		return kIOReturnNoSpace;
++	}
++	memcpy(args->structureOutput, buf, len);
++	args->structureOutputSize = len;
++	return kIOReturnSuccess;
++}
++
++static uint8_t *
++santoni_struct_in(IOExternalMethodArguments *args, uint32_t *len)
++{
++	uint8_t *copy;
++
++	if (args->structureInputDescriptor != NULL) {
++		*len = (uint32_t)args->structureInputDescriptor->getLength();
++	} else {
++		*len = args->structureInputSize;
++	}
++	if (*len == 0 || *len > SANTONI_SURF_MAX_PROPS) {
++		return NULL;
++	}
++	copy = (uint8_t *)IOMalloc(*len);
++	if (copy == NULL) {
++		return NULL;
++	}
++	if (args->structureInputDescriptor != NULL) {
++		IOMemoryDescriptor *in = args->structureInputDescriptor;
++		if (in->prepare() != kIOReturnSuccess) {
++			IOFree(copy, *len);
++			return NULL;
++		}
++		in->readBytes(0, copy, *len);
++		in->complete();
++	} else {
++		memcpy(copy, args->structureInput, *len);
++	}
++	return copy;
++}
++
++/* Per-client mapping of one surface. */
++class SantoniSurfaceRef : public OSObject {
++	OSDeclareDefaultStructors(SantoniSurfaceRef);
++
++public:
++	SantoniSurface *surface;
++	IOMemoryMap    *data;
++	IOMemoryMap    *state;
++	uint32_t        count;
++
++	bool init() override { surface = NULL; data = NULL; state = NULL; count = 0; return OSObject::init(); }
++	void free() override;
++};
++
++OSDefineMetaClassAndStructors(SantoniSurfaceRef, OSObject);
++
++void
++SantoniSurfaceRef::free()
++{
++	OSSafeReleaseNULL(data);
++	OSSafeReleaseNULL(state);
++	if (surface != NULL) {
++		santoni_surf_put(surface);
++		surface->release();
++		surface = NULL;
++	}
++	OSObject::free();
++}
++
++static uint64_t santoni_surf_logged;
++
++static void
++santoni_surf_log_once(const char *what, uint32_t n)
++{
++	if (n >= 64 || (santoni_surf_logged & (1ULL << n))) {
++		return;
++	}
++	santoni_surf_logged |= 1ULL << n;
++	char name[32];
++	proc_selfname(name, sizeof(name));
++	IOLog("SANTONI SURF: %s %s %u\n", name, what, n);
++}
++
++class IOSurfaceRootUserClient : public IOUserClient {
++	OSDeclareDefaultStructors(IOSurfaceRootUserClient);
++
++	IOLock  *fLock;
++	OSArray *fRefs;
++
++	SantoniSurfaceRef *findRef(uint32_t id, unsigned int *index);
++	IOReturn addRef(SantoniSurface *s, SantoniSurfaceRef **refOut, bool *existingOut);
++	IOReturn releaseSurface(uint32_t id);
++	IOReturn create(IOExternalMethodArguments *args);
++	IOReturn wrapClient(uint32_t selector, IOExternalMethodArguments *args);
++	IOReturn valueCall(uint32_t selector, IOExternalMethodArguments *args);
++	IOReturn bulkAttachments(IOExternalMethodArguments *args);
++	IOReturn lockUnlock(uint32_t selector, IOExternalMethodArguments *args);
++
++public:
++	task_t fTask;
++
++	bool initWithTask(task_t owningTask, void *securityID, UInt32 type) override;
++	void free() override;
++	IOReturn clientClose(void) override;
++	IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++	    IOExternalMethodDispatch *dispatch, OSObject *target,
++	    void *reference) override;
++
++	/* Shared helper for Create, Lookup, and IOSurfaceSendRight LookupFromMachPort. */
++	IOReturn returnSurface(SantoniSurface *s, IOExternalMethodArguments *args,
++	    bool zeroIfExisting);
++};
++
++OSDefineMetaClassAndStructors(IOSurfaceRootUserClient, IOUserClient);
++
++static IOSurfaceRootUserClient *
++santoni_find_root_client_for_task(task_t task)
++{
++	IOSurfaceRootUserClient *found = NULL;
++	if (santoni_surf_lock == NULL || santoni_root_clients == NULL) {
++		return NULL;
++	}
++	IOLockLock(santoni_surf_lock);
++	for (unsigned int i = 0; i < santoni_root_clients->getCount(); i++) {
++		IOSurfaceRootUserClient *c =
++		    (IOSurfaceRootUserClient *)santoni_root_clients->getObject(i);
++		if (c != NULL && c->fTask == task) {
++			found = c;
++			found->retain();
++			break;
++		}
++	}
++	IOLockUnlock(santoni_surf_lock);
++	return found;
++}
++
++static void
++santoni_register_root_client(IOSurfaceRootUserClient *c)
++{
++	santoni_surf_init_lock();
++	IOLockLock(santoni_surf_lock);
++	if (santoni_root_clients == NULL) {
++		santoni_root_clients = OSArray::withCapacity(32);
++	}
++	if (santoni_root_clients != NULL) {
++		santoni_root_clients->setObject(c);
++	}
++	IOLockUnlock(santoni_surf_lock);
++}
++
++static void
++santoni_unregister_root_client(IOSurfaceRootUserClient *c)
++{
++	if (santoni_surf_lock == NULL || santoni_root_clients == NULL) {
++		return;
++	}
++	IOLockLock(santoni_surf_lock);
++	unsigned int idx = santoni_root_clients->getNextIndexOfObject(c, 0);
++	if (idx != (unsigned int)-1) {
++		santoni_root_clients->removeObject(idx);
++	}
++	IOLockUnlock(santoni_surf_lock);
++}
++
++/* Fill iOS 10.3.3 0x3c8-byte IOSurfaceLockResult. */
++static void
++santoni_surf_fill_result(SantoniSurface *s, SantoniSurfaceRef *ref, bool zeroAddr, uint8_t *out)
++{
++	bzero(out, SANTONI_SURF_RESULT_SIZE);
++	put64(out, 0x00, zeroAddr ? 0 : (ref->data->getAddress() + s->wrapDelta));
++	put64(out, 0x08, ref->state->getAddress());
++	put32(out, 0x10, s->id);
++	put32(out, 0x14, s->allocSize);
++	put32(out, 0x18, s->width);
++	put32(out, 0x1c, s->height);
++	put32(out, 0x20, s->bytesPerRow);
++	put32(out, 0x24, s->offset);
++	put32(out, 0x28, s->pixelFormat);
++	put32(out, 0x2c, s->allocSize);
++	put32(out, 0x30, s->planeCount);
++	put32(out, 0x34, 0);
++	memcpy(out + 0x38, &s->bytesPerElement, 2);
++	out[0x3a] = s->elementWidth;
++	out[0x3b] = s->elementHeight;
++	put32(out, 0x3c, s->cacheMode);
++	put32(out, 0x40, *santoni_state32(s, SANTONI_SURF_STATE_SEED));
++	put32(out, 0x44, 0);
++	for (uint32_t i = 0; i < s->planeCount && i < SANTONI_SURFACE_MAX_PLANES; i++) {
++		uint8_t *p = out + 0x48 + i * 0x1c;
++		const struct santoni_surface_plane *pl = &s->planes[i];
++		put32(p, 0x00, pl->width);
++		put32(p, 0x04, pl->height);
++		put32(p, 0x08, pl->size);
++		put32(p, 0x0c, pl->offset);
++		put32(p, 0x10, pl->bytesPerRow);
++		put32(p, 0x14, 0);
++		memcpy(p + 0x18, &pl->bytesPerElement, 2);
++		p[0x1a] = pl->elementWidth;
++		p[0x1b] = pl->elementHeight;
++	}
++}
++
++bool
++IOSurfaceRootUserClient::initWithTask(task_t owningTask, void *securityID, UInt32 type)
++{
++	if (!IOUserClient::initWithTask(owningTask, securityID, type)) {
++		return false;
++	}
++	fTask = owningTask;
++	fLock = IOLockAlloc();
++	fRefs = OSArray::withCapacity(16);
++	if (fLock == NULL || fRefs == NULL) {
++		return false;
++	}
++	santoni_register_root_client(this);
++	return true;
++}
++
++void
++IOSurfaceRootUserClient::free()
++{
++	santoni_unregister_root_client(this);
++	OSSafeReleaseNULL(fRefs);
++	if (fLock != NULL) {
++		IOLockFree(fLock);
++		fLock = NULL;
++	}
++	IOUserClient::free();
++}
++
++IOReturn
++IOSurfaceRootUserClient::clientClose(void)
++{
++	santoni_unregister_root_client(this);
++	if (fLock != NULL && fRefs != NULL) {
++		IOLockLock(fLock);
++		fRefs->flushCollection();
++		IOLockUnlock(fLock);
++	}
++	terminate();
++	return kIOReturnSuccess;
++}
++
++/* Lock held. */
++SantoniSurfaceRef *
++IOSurfaceRootUserClient::findRef(uint32_t id, unsigned int *index)
++{
++	for (unsigned int i = 0; i < fRefs->getCount(); i++) {
++		SantoniSurfaceRef *ref = (SantoniSurfaceRef *)fRefs->getObject(i);
++		if (ref->surface->id == id) {
++			if (index != NULL) {
++				*index = i;
++			}
++			return ref;
++		}
++	}
++	return NULL;
++}
++
++IOReturn
++IOSurfaceRootUserClient::addRef(SantoniSurface *s, SantoniSurfaceRef **refOut, bool *existingOut)
++{
++	IOLockLock(fLock);
++	SantoniSurfaceRef *ref = findRef(s->id, NULL);
++	if (ref != NULL && ref->surface == s) {
++		ref->count++;
++		ref->retain();
++		IOLockUnlock(fLock);
++		santoni_surf_put(s);
++		*refOut = ref;
++		if (existingOut != NULL) {
++			*existingOut = true;
++		}
++		return kIOReturnSuccess;
++	}
++	IOLockUnlock(fLock);
++
++	ref = OSTypeAlloc(SantoniSurfaceRef);
++	if (ref == NULL || !ref->init()) {
++		OSSafeReleaseNULL(ref);
++		santoni_surf_put(s);
++		return kIOReturnNoMemory;
++	}
++	s->retain();
++	ref->surface = s;
++	ref->count = 1;
++	ref->data = s->memory->createMappingInTask(fTask, 0, kIOMapAnywhere | s->mapCache);
++	ref->state = s->state->createMappingInTask(fTask, 0, kIOMapAnywhere | kIOMapReadOnly);
++	if (ref->data == NULL || ref->state == NULL) {
++		ref->release();
++		return kIOReturnVMError;
++	}
++	IOLockLock(fLock);
++	SantoniSurfaceRef *raced = findRef(s->id, NULL);
++	if (raced != NULL && raced->surface == s) {
++		raced->count++;
++		raced->retain();
++		IOLockUnlock(fLock);
++		ref->release();
++		*refOut = raced;
++		if (existingOut != NULL) {
++			*existingOut = true;
++		}
++		return kIOReturnSuccess;
++	}
++	fRefs->setObject(ref);
++	/* ref keeps one caller retain for *refOut; fRefs also retained it. */
++	IOLockUnlock(fLock);
++	*refOut = ref;
++	if (existingOut != NULL) {
++		*existingOut = false;
++	}
++	return kIOReturnSuccess;
++}
++
++IOReturn
++IOSurfaceRootUserClient::releaseSurface(uint32_t id)
++{
++	unsigned int index = 0;
++	IOLockLock(fLock);
++	SantoniSurfaceRef *ref = findRef(id, &index);
++	if (ref != NULL && --ref->count == 0) {
++		fRefs->removeObject(index);
++	}
++	IOLockUnlock(fLock);
++	return ref != NULL ? kIOReturnSuccess : kIOReturnNotFound;
++}
++
++IOReturn
++IOSurfaceRootUserClient::returnSurface(SantoniSurface *s, IOExternalMethodArguments *args,
++    bool zeroIfExisting)
++{
++	SantoniSurfaceRef *ref = NULL;
++	bool existing = false;
++	IOReturn ret = addRef(s, &ref, &existing);
++	if (ret != kIOReturnSuccess) {
++		return ret;
++	}
++	uint8_t *out = (uint8_t *)IOMalloc(SANTONI_SURF_RESULT_SIZE);
++	if (out == NULL) {
++		ret = kIOReturnNoMemory;
++	} else {
++		santoni_surf_fill_result(s, ref, zeroIfExisting && existing, out);
++		ret = santoni_struct_out(args, out, SANTONI_SURF_RESULT_SIZE);
++		IOFree(out, SANTONI_SURF_RESULT_SIZE);
++	}
++	ref->release();
++	if (ret != kIOReturnSuccess) {
++		releaseSurface(s->id);
++	}
++	return ret;
++}
++
++IOReturn
++IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
++{
++	uint32_t len = 0;
++	uint8_t *in = santoni_struct_in(args, &len);
++	if (in == NULL) {
++		return kIOReturnBadArgument;
++	}
++	OSObject *obj = OSUnserializeXML((const char *)in, len);
++	IOFree(in, len);
++	OSDictionary *props = OSDynamicCast(OSDictionary, obj);
++	if (props == NULL) {
++		OSSafeReleaseNULL(obj);
++		IOLog("SANTONI SURF: create: bad property dictionary (%u bytes)\n", len);
++		return kIOReturnBadArgument;
++	}
++
++	SantoniSurface *s = santoni_surf_alloc();
++	if (s == NULL) {
++		props->release();
++		return kIOReturnNoMemory;
++	}
++	s->parentID = args->scalarInputCount > 0 ? (uint32_t)args->scalarInput[0] : 0;
++	IOReturn ret = santoni_surf_layout(s, props);
++	if (ret == kIOReturnSuccess) {
++		IOBufferMemoryDescriptor *mem = NULL;
++		if ((uint64_t)OSAddAtomic64(s->allocSize, (volatile SInt64 *)&santoni_surf_wired) +
++		    s->allocSize <= SANTONI_SURF_WIRED_MAX) {
++			mem = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
++			    kIODirectionInOut | kIOMemoryKernelUserShared, s->allocSize, page_size);
++		}
++		if (mem == NULL) {
++			OSAddAtomic64(-(SInt64)s->allocSize, (volatile SInt64 *)&santoni_surf_wired);
++			ret = kIOReturnNoMemory;
++		} else {
++			bzero(mem->getBytesNoCopy(), s->allocSize);
++			s->memory = mem;
++			s->mapCache = kIOMapDefaultCache;
++			if (!santoni_surf_publish(s)) {
++				ret = kIOReturnNoResources;
++			}
++		}
++	}
++	if (ret != kIOReturnSuccess || santoni_surf_creates_logged < 24) {
++		char name[32];
++		proc_selfname(name, sizeof(name));
++		santoni_surf_creates_logged++;
++		IOLog("SANTONI SURF: %s create id %u %ux%u fmt 0x%x bpe %u bpr %u planes %u size %u -> 0x%x\n",
++		    name, s->id, s->width, s->height, s->pixelFormat, s->bytesPerElement,
++		    s->bytesPerRow, s->planeCount, s->allocSize, ret);
++	}
++	props->release();
++	if (ret != kIOReturnSuccess) {
++		s->release();
++		return ret;
++	}
++	ret = returnSurface(s, args, false);
++	s->release();
++	return ret;
++}
++
++IOReturn
++IOSurfaceRootUserClient::wrapClient(uint32_t selector, IOExternalMethodArguments *args)
++{
++	uint64_t address = 0, size = 0;
++	uint32_t width = 0, height = 0, format = 0, bpe = 0, bpr = 0;
++
++	if (selector == kSantoniSurfWrapClientImage) {
++		const uint8_t *in = (const uint8_t *)args->structureInput;
++		if (in == NULL || args->structureInputSize < 0x1c) {
++			return kIOReturnBadArgument;
++		}
++		memcpy(&address, in + 0x00, 8);
++		memcpy(&width,   in + 0x08, 4);
++		memcpy(&height,  in + 0x0c, 4);
++		memcpy(&format,  in + 0x10, 4);
++		memcpy(&bpe,     in + 0x14, 4);
++		memcpy(&bpr,     in + 0x18, 4);
++		if (width == 0 || height == 0 || bpe == 0 || bpe > 16 || bpr < (uint64_t)width * bpe) {
++			return kIOReturnBadArgument;
++		}
++		size = (uint64_t)bpr * height;
++	} else {
++		if (args->scalarInputCount < 2) {
++			return kIOReturnBadArgument;
++		}
++		address = args->scalarInput[0];
++		size = args->scalarInput[1];
++		width = (uint32_t)size;
++		height = 1;
++		bpe = 1;
++		bpr = (uint32_t)size;
++	}
++	if (address == 0 || size == 0 || size > SANTONI_SURF_MAX_ALLOC) {
++		return kIOReturnBadArgument;
++	}
++	uint64_t first = trunc_page_64(address);
++	uint64_t length = round_page_64(address + size) - first;
++	IOMemoryDescriptor *md = IOMemoryDescriptor::withAddressRange(first, length, kIODirectionInOut, fTask);
++	if (md == NULL) {
++		return kIOReturnNoMemory;
++	}
++	if (md->prepare() != kIOReturnSuccess) {
++		md->release();
++		return kIOReturnVMError;
++	}
++	SantoniSurface *s = santoni_surf_alloc();
++	if (s == NULL) {
++		md->complete();
++		md->release();
++		return kIOReturnNoMemory;
++	}
++	s->memory = md;
++	s->wrapped = true;
++	s->wrapDelta = (uint32_t)(address - first);
++	s->mapCache = kIOMapDefaultCache;
++	s->width = width;
++	s->height = height;
++	s->pixelFormat = format;
++	s->bytesPerElement = (uint16_t)bpe;
++	s->elementWidth = 1;
++	s->elementHeight = 1;
++	s->bytesPerRow = bpr;
++	s->allocSize = (uint32_t)size;
++	s->planeCount = 0;
++	if (!santoni_surf_publish(s)) {
++		s->release();
++		return kIOReturnNoResources;
++	}
++	IOReturn ret = returnSurface(s, args, false);
++	s->release();
++	return ret;
++}
++
++static void
++santoni_values_changed_locked(SantoniSurface *s)
++{
++	uint32_t size = 0;
++	if (s->values != NULL && s->values->getCount() != 0) {
++		OSSerialize *ser = OSSerialize::binaryWithCapacity(4096);
++		if (ser != NULL && s->values->serialize(ser)) {
++			size = ser->getLength() + 8;
++		}
++		OSSafeReleaseNULL(ser);
++	}
++	*santoni_state32(s, SANTONI_SURF_STATE_VSEED) =
++	    (*santoni_state32(s, SANTONI_SURF_STATE_VSEED) + 2) | 1;
++	*santoni_state32(s, SANTONI_SURF_STATE_VSIZE) = size;
++}
++
++IOReturn
++IOSurfaceRootUserClient::valueCall(uint32_t selector, IOExternalMethodArguments *args)
++{
++	uint32_t len = 0, id = 0, seed = 0;
++	uint8_t *in = santoni_struct_in(args, &len);
++	IOReturn ret = kIOReturnBadArgument;
++	OSSerialize *ser = NULL;
++	uint32_t length = 0;
++
++	if (in == NULL) {
++		return kIOReturnBadArgument;
++	}
++	if (len < 9 || (selector != kSantoniSurfSetValue && in[len - 1] != 0)) {
++		IOFree(in, len);
++		return kIOReturnBadArgument;
++	}
++	memcpy(&id, in, sizeof(id));
++	SantoniSurface *s = santoni_surface_copy(id);
++	if (s == NULL) {
++		IOFree(in, len);
++		return kIOReturnNotFound;
++	}
++	OSObject *obj = selector == kSantoniSurfSetValue ?
++	    OSUnserializeXML((const char *)in + 8, len - 8) : NULL;
++	IOLockLock(santoni_surf_lock);
++	if (s->values == NULL) {
++		s->values = OSDictionary::withCapacity(4);
++	}
++	if (s->values == NULL) {
++		ret = kIOReturnNoMemory;
++	} else if (selector == kSantoniSurfSetValue) {
++		OSArray *array = OSDynamicCast(OSArray, obj);
++		OSString *key = array != NULL ? OSDynamicCast(OSString, array->getObject(1)) : NULL;
++		OSDictionary *all = array != NULL ? OSDynamicCast(OSDictionary, array->getObject(0)) : NULL;
++		if (array != NULL && array->getCount() == 2 && key != NULL && array->getObject(0) != NULL) {
++			s->values->setObject(key, array->getObject(0));
++			ret = kIOReturnSuccess;
++		} else if (array != NULL && array->getCount() == 1 && all != NULL) {
++			s->values->merge(all);
++			ret = kIOReturnSuccess;
++		}
++		if (ret == kIOReturnSuccess) {
++			santoni_values_changed_locked(s);
++		}
++	} else if (selector == kSantoniSurfRemoveValue) {
++		const char *key = (const char *)in + 8;
++		if (key[0] == 0) {
++			s->values->flushCollection();
++		} else {
++			s->values->removeObject(key);
++		}
++		santoni_values_changed_locked(s);
++		ret = kIOReturnSuccess;
++	} else {
++		const char *key = (const char *)in + 8;
++		OSObject *value = key[0] != 0 ? s->values->getObject(key) : s->values;
++		ret = kIOReturnSuccess;
++		if (value != NULL && (key[0] != 0 || s->values->getCount() != 0)) {
++			ser = OSSerialize::binaryWithCapacity(4096);
++			if (ser == NULL || !value->serialize(ser)) {
++				ret = kIOReturnNoMemory;
++			} else {
++				length = ser->getLength();
++			}
++		}
++	}
++	seed = *santoni_state32(s, SANTONI_SURF_STATE_VSEED);
++	IOLockUnlock(santoni_surf_lock);
++	OSSafeReleaseNULL(obj);
++	IOFree(in, len);
++
++	if (ret == kIOReturnSuccess && selector == kSantoniSurfCopyValue) {
++		uint32_t header[2] = { 0, seed };
++		uint32_t total = (uint32_t)sizeof(header) + length;
++		uint8_t *buf = (uint8_t *)IOMalloc(total);
++		if (buf == NULL) {
++			ret = kIOReturnNoMemory;
++		} else {
++			memcpy(buf, header, sizeof(header));
++			if (length != 0) {
++				memcpy(buf + sizeof(header), ser->text(), length);
++			}
++			ret = santoni_struct_out(args, buf, total);
++			IOFree(buf, total);
++		}
++	} else if (ret == kIOReturnSuccess) {
++		if (args->structureOutput != NULL && args->structureOutputSize >= sizeof(seed)) {
++			memcpy(args->structureOutput, &seed, sizeof(seed));
++			args->structureOutputSize = sizeof(seed);
++		}
++	}
++	OSSafeReleaseNULL(ser);
++	s->release();
++	return ret;
++}
++
++IOReturn
++IOSurfaceRootUserClient::bulkAttachments(IOExternalMethodArguments *args)
++{
++	static const uint8_t field[11][2] = {
++		{ 0x00, 0x20 }, { 0x20, 0x30 }, { 0x30, 0x38 }, { 0x38, 0x39 },
++		{ 0x39, 0x3a }, { 0x3a, 0x3b }, { 0x3b, 0x3c }, { 0x3c, 0x3d },
++		{ 0x3d, 0x3e }, { 0x3e, 0x3f }, { 0x3f, 0x40 },
++	};
++	uint32_t len = 0, id = 0;
++	uint64_t size = 0, mask = 0;
++	uint8_t *in = santoni_struct_in(args, &len);
++	if (in == NULL || len < 0x54) {
++		if (in != NULL) {
++			IOFree(in, len);
++		}
++		return kIOReturnBadArgument;
++	}
++	memcpy(&size, in + 0x40, 8);
++	memcpy(&mask, in + 0x48, 8);
++	memcpy(&id,   in + 0x50, 4);
++	SantoniSurface *s = (size <= SANTONI_SURF_BULK_SIZE) ? santoni_surface_copy(id) : NULL;
++	if (s == NULL) {
++		IOFree(in, len);
++		return size > SANTONI_SURF_BULK_SIZE ? kIOReturnBadArgument : kIOReturnNotFound;
++	}
++	uint8_t *bulk = (uint8_t *)s->state->getBytesNoCopy() + SANTONI_SURF_STATE_BULK;
++	IOLockLock(santoni_surf_lock);
++	for (unsigned i = 0; i < 11; i++) {
++		if ((mask & (1ull << i)) && field[i][1] <= size) {
++			memcpy(bulk + field[i][0], in + field[i][0], field[i][1] - field[i][0]);
++		}
++	}
++	IOLockUnlock(santoni_surf_lock);
++	IOFree(in, len);
++	s->release();
++	return kIOReturnSuccess;
++}
++
++IOReturn
++IOSurfaceRootUserClient::lockUnlock(uint32_t selector, IOExternalMethodArguments *args)
++{
++	if (args->structureInput == NULL || args->structureInputSize < 8) {
++		return kIOReturnBadArgument;
++	}
++	uint32_t id = 0, options = 0;
++	memcpy(&id, (const uint8_t *)args->structureInput + 0, 4);
++	memcpy(&options, (const uint8_t *)args->structureInput + 4, 4);
++
++	IOLockLock(fLock);
++	SantoniSurfaceRef *ref = findRef(id, NULL);
++	if (ref != NULL) {
++		ref->retain();
++	}
++	IOLockUnlock(fLock);
++	if (ref == NULL) {
++		return kIOReturnNotFound;
++	}
++	SantoniSurface *s = ref->surface;
++	IOReturn ret = kIOReturnSuccess;
++	if (selector == kSantoniSurfLock) {
++		uint8_t *out = (uint8_t *)IOMalloc(SANTONI_SURF_RESULT_SIZE);
++		if (out == NULL) {
++			ret = kIOReturnNoMemory;
++		} else {
++			santoni_surf_fill_result(s, ref, false, out);
++			ret = santoni_struct_out(args, out, SANTONI_SURF_RESULT_SIZE);
++			IOFree(out, SANTONI_SURF_RESULT_SIZE);
++		}
++	} else {
++		uint32_t seed;
++		if (!(options & kIOSurfaceLockReadOnly)) {
++			seed = (uint32_t)OSIncrementAtomic((volatile SInt32 *)santoni_state32(s, SANTONI_SURF_STATE_SEED)) + 1;
++		} else {
++			seed = *santoni_state32(s, SANTONI_SURF_STATE_SEED);
++		}
++		if (args->structureOutput != NULL && args->structureOutputSize >= sizeof(seed)) {
++			memcpy(args->structureOutput, &seed, sizeof(seed));
++			args->structureOutputSize = sizeof(seed);
++		}
++	}
++	ref->release();
++	return ret;
++}
++
++IOReturn
++IOSurfaceRootUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++    __unused IOExternalMethodDispatch *dispatch, __unused OSObject *target,
++    __unused void *reference)
++{
++	uint64_t arg0 = args->scalarInputCount > 0 ? args->scalarInput[0] : 0;
++
++	switch (selector) {
++	case kSantoniSurfLimits: {
++		/* iOS 10.3.3 limits struct: 0x14 (20) bytes */
++		uint8_t limits[0x14] = { 0 };
++		put32(limits, 0x00, SANTONI_SURF_ROW_ALIGN - 1);    /* offset alignment - 1 */
++		put32(limits, 0x04, SANTONI_SURF_ROW_ALIGN - 1);    /* bytesPerRow alignment - 1 */
++		put32(limits, 0x08, SANTONI_SURF_MAX_DIM * 4);      /* max bytesPerRow */
++		put32(limits, 0x0c, SANTONI_SURF_MAX_DIM);          /* max width */
++		put32(limits, 0x10, SANTONI_SURF_MAX_DIM);          /* max height */
++		santoni_surf_log_once("sel", selector);
++		return santoni_struct_out(args, limits, sizeof(limits));
++	}
++	case kSantoniSurfCreate:
++		return create(args);
++	case kSantoniSurfRelease:
++		return releaseSurface((uint32_t)arg0);
++	case kSantoniSurfLock:
++	case kSantoniSurfUnlock:
++		return lockUnlock(selector, args);
++	case kSantoniSurfLookup: {
++		SantoniSurface *s = santoni_surface_copy((uint32_t)arg0);
++		IOReturn ret = kIOReturnNotFound;
++		if (s != NULL) {
++			ret = santoni_surf_get(s) ? returnSurface(s, args, false) : kIOReturnNotFound;
++			s->release();
++		}
++		santoni_surf_log_once("sel", selector);
++		return ret;
++	}
++	case kSantoniSurfWrapClientImage:
++	case kSantoniSurfWrapClientMemory:
++		santoni_surf_log_once("sel", selector);
++		return wrapClient(selector, args);
++	case kSantoniSurfSetValue:
++	case kSantoniSurfCopyValue:
++	case kSantoniSurfRemoveValue:
++		santoni_surf_log_once("sel", selector);
++		return valueCall(selector, args);
++	case kSantoniSurfSetBulkAttachments:
++		santoni_surf_log_once("sel", selector);
++		return bulkAttachments(args);
++	case kSantoniSurfIncrementUse:
++	case kSantoniSurfDecrementUse: {
++		SantoniSurface *s = santoni_surface_copy((uint32_t)arg0);
++		if (s == NULL) {
++			return kIOReturnNotFound;
++		}
++		IOLockLock(santoni_surf_lock);
++		uint32_t *uc = santoni_state32(s, SANTONI_SURF_STATE_USECOUNT);
++		if (selector == kSantoniSurfIncrementUse) {
++			(*uc)++;
++		} else if (*uc > 0) {
++			(*uc)--;
++		}
++		IOLockUnlock(santoni_surf_lock);
++		s->release();
++		return kIOReturnSuccess;
++	}
++	case kSantoniSurfSetPurgeable:
++	case kSantoniSurfBindAccel:
++	case kSantoniSurfSetYCbCrMatrix: {
++		SantoniSurface *s = args->scalarInputCount >= 2 ? santoni_surface_copy((uint32_t)arg0) : NULL;
++		santoni_surf_log_once("sel", selector);
++		if (s == NULL) {
++			return args->scalarInputCount >= 2 ? kIOReturnNotFound : kIOReturnBadArgument;
++		}
++		IOLockLock(santoni_surf_lock);
++		if (selector == kSantoniSurfSetPurgeable) {
++			if (args->scalarOutputCount >= 1) {
++				args->scalarOutput[0] = s->purgeable;
++				args->scalarOutputCount = 1;
++			}
++			if (args->scalarInput[1] != 3) {
++				s->purgeable = (uint32_t)args->scalarInput[1];
++			}
++		} else if (selector == kSantoniSurfBindAccel && args->scalarInputCount >= 3) {
++			uint16_t accel[2] = { (uint16_t)args->scalarInput[1], (uint16_t)args->scalarInput[2] };
++			memcpy((uint8_t *)s->state->getBytesNoCopy() + SANTONI_SURF_STATE_ACCEL, accel, sizeof(accel));
++		} else if (selector == kSantoniSurfSetYCbCrMatrix) {
++			*santoni_state32(s, SANTONI_SURF_STATE_YCBCR) = (uint32_t)args->scalarInput[1];
++		}
++		IOLockUnlock(santoni_surf_lock);
++		s->release();
++		return kIOReturnSuccess;
++	}
++	case kSantoniSurfSetTiled:
++	case kSantoniSurfIsTiled:
++	case kSantoniSurfGetTileFormat:
++	default:
++		for (uint32_t i = 0; i < args->scalarOutputCount; i++) {
++			args->scalarOutput[i] = 0;
++		}
++		if (args->structureOutput != NULL && args->structureOutputDescriptor == NULL) {
++			bzero(args->structureOutput, args->structureOutputSize);
++		}
++		santoni_surf_log_once("sel", selector);
++		return kIOReturnSuccess;
++	}
++}
++
++/*
++ * Mach port send-right user client for IOSurfaceCreateMachPort and
++ * IOMobileFramebufferGetLayerDefaultSurface. May be passed over Mach IPC to
++ * another task; externalMethod(0) maps into current_task()'s root client.
++ */
++class IOSurfaceSendRightUserClient : public IOUserClient {
++	OSDeclareDefaultStructors(IOSurfaceSendRightUserClient);
++
++public:
++	SantoniSurface *fSurface;
++
++	bool initWithSurface(SantoniSurface *s, task_t owningTask, void *securityID, UInt32 type);
++	void free() override;
++	IOReturn clientClose(void) override;
++	IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++	    IOExternalMethodDispatch *dispatch, OSObject *target,
++	    void *reference) override;
++};
++
++OSDefineMetaClassAndStructors(IOSurfaceSendRightUserClient, IOUserClient);
++
++bool
++IOSurfaceSendRightUserClient::initWithSurface(SantoniSurface *s, task_t owningTask,
++    void *securityID, UInt32 type)
++{
++	if (s == NULL || !IOUserClient::initWithTask(owningTask, securityID, type)) {
++		return false;
++	}
++	if (!santoni_surf_get(s)) {
++		return false;
++	}
++	s->retain();
++	fSurface = s;
++	return true;
++}
++
++void
++IOSurfaceSendRightUserClient::free()
++{
++	if (fSurface != NULL) {
++		santoni_surf_put(fSurface);
++		fSurface->release();
++		fSurface = NULL;
++	}
++	IOUserClient::free();
++}
++
++IOReturn
++IOSurfaceSendRightUserClient::clientClose(void)
++{
++	terminate();
++	return kIOReturnSuccess;
++}
++
++IOReturn
++IOSurfaceSendRightUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++    __unused IOExternalMethodDispatch *dispatch, __unused OSObject *target,
++    __unused void *reference)
++{
++	if (selector != 0 || fSurface == NULL) {
++		return kIOReturnUnsupported;
++	}
++	IOSurfaceRootUserClient *root = santoni_find_root_client_for_task(current_task());
++	if (root == NULL) {
++		IOLog("SANTONI SURF: send-right lookup with no IOSurfaceRootUserClient for task\n");
++		return kIOReturnNotOpen;
++	}
++	IOReturn ret = kIOReturnNotFound;
++	if (santoni_surf_get(fSurface)) {
++		ret = root->returnSurface(fSurface, args, true);
++	}
++	root->release();
++	return ret;
++}
++
++IOReturn
++santoni_surface_new_send_right(IOService *provider, SantoniSurface *surface,
++    task_t owningTask, void *securityID, IOUserClient **handler)
++{
++	if (provider == NULL || surface == NULL || handler == NULL) {
++		return kIOReturnBadArgument;
++	}
++	IOSurfaceSendRightUserClient *uc = OSTypeAlloc(IOSurfaceSendRightUserClient);
++	if (uc == NULL || !uc->initWithSurface(surface, owningTask, securityID, surface->id)) {
++		OSSafeReleaseNULL(uc);
++		return kIOReturnNoMemory;
++	}
++	if (!uc->attach(provider) || !uc->start(provider)) {
++		uc->detach(provider);
++		uc->release();
++		return kIOReturnError;
++	}
++	*handler = uc;
++	return kIOReturnSuccess;
++}
++
++class IOCoreSurfaceRoot : public IOService {
++	OSDeclareDefaultStructors(IOCoreSurfaceRoot);
++
++public:
++	bool start(IOService *provider) override;
++	IOReturn newUserClient(task_t owningTask, void *securityID,
++	    UInt32 type, IOUserClient **handler) override;
++};
++
++OSDefineMetaClassAndStructors(IOCoreSurfaceRoot, IOService);
++
++bool
++IOCoreSurfaceRoot::start(IOService *provider)
++{
++	if (!IOService::start(provider)) {
++		return false;
++	}
++	santoni_surf_init_lock();
++	registerService();
++	IOLog("SANTONI SURF: IOCoreSurfaceRoot registered (iOS 10.3.3 ABI)\n");
++	return true;
++}
++
++IOReturn
++IOCoreSurfaceRoot::newUserClient(task_t owningTask, void *securityID,
++    UInt32 type, IOUserClient **handler)
++{
++	if (type != 0) {
++		SantoniSurface *s = santoni_surface_copy(type);
++		if (s == NULL) {
++			return kIOReturnNotFound;
++		}
++		IOReturn ret = santoni_surface_new_send_right(this, s, owningTask, securityID, handler);
++		s->release();
++		return ret;
++	}
++	IOSurfaceRootUserClient *uc = OSTypeAlloc(IOSurfaceRootUserClient);
++	if (uc == NULL || !uc->initWithTask(owningTask, securityID, type)) {
++		OSSafeReleaseNULL(uc);
++		return kIOReturnNoMemory;
++	}
++	if (!uc->attach(this) || !uc->start(this)) {
++		uc->detach(this);
++		uc->release();
++		return kIOReturnError;
++	}
++	*handler = uc;
++	return kIOReturnSuccess;
++}
++#endif /* ARM64_BOARD_CONFIG_SANTONI */
+diff --git a/iokit/Kernel/SantoniSurface.h b/iokit/Kernel/SantoniSurface.h
+new file mode 100644
+index 0000000..edc15ae
+--- /dev/null
++++ b/iokit/Kernel/SantoniSurface.h
+@@ -0,0 +1,78 @@
++/*
++ * Built-in IOSurface (IOCoreSurfaceRoot) for SANTONI (iOS 10.3.3 ABI).
++ *
++ * Shared with SantoniFramebuffer.cpp: the framebuffer looks surfaces up by
++ * id when a swap names them, publishes a 32-bit BGRA shadow buffer as the
++ * default framebuffer surface, and creates IOSurfaceSendRight user clients
++ * when IOMobileFramebufferGetLayerDefaultSurface opens AppleCLCD with type 3.
++ */
++#ifndef _SANTONI_SURFACE_H
++#define _SANTONI_SURFACE_H
++
++#include <pexpert/arm64/board_config.h>
++
++#if defined(ARM64_BOARD_CONFIG_SANTONI)
++#include <IOKit/IOMemoryDescriptor.h>
++#include <IOKit/IOBufferMemoryDescriptor.h>
++#include <IOKit/IOUserClient.h>
++#include <libkern/c++/OSDictionary.h>
++#include <libkern/c++/OSObject.h>
++#include <mach/mach_types.h>
++
++#define SANTONI_SURFACE_MAX_PLANES      32
++
++struct santoni_surface_plane {
++	uint32_t width, height, bytesPerRow, offset, size;
++	uint16_t bytesPerElement;
++	uint8_t  elementWidth, elementHeight;
++};
++
++class SantoniSurface : public OSObject {
++	OSDeclareDefaultStructors(SantoniSurface);
++
++public:
++	uint32_t id;
++	uint32_t width, height, bytesPerRow, offset, pixelFormat, allocSize;
++	uint16_t bytesPerElement;
++	uint8_t  elementWidth, elementHeight;
++	uint32_t cacheMode, planeCount, parentID;
++	struct santoni_surface_plane planes[SANTONI_SURFACE_MAX_PLANES];
++
++	IOMemoryDescriptor       *memory;       /* pixels (buffer, physical, or wrapped) */
++	IOOptionBits              mapCache;     /* cache mode for user mappings */
++	IOBufferMemoryDescriptor *state;        /* shared state page, read-only for users */
++	IOMemoryMap              *kernelMap;    /* lazily created for kernel copies */
++	OSDictionary             *values;       /* IOSurfaceSetValue / CopyAllValues */
++	uint32_t                  purgeable;    /* IOSurfaceSetPurgeable state */
++	uint32_t                  wrapDelta;    /* wrapped client memory offset in first page */
++	bool                      wrapped;      /* prepared task address range */
++
++	bool init() override;
++	void free() override;
++
++	/* Kernel virtual address of pixel storage (mapped on first use), or 0. */
++	uintptr_t kernelAddress();
++};
++
++/* Retained surface for an id, or NULL. */
++SantoniSurface *santoni_surface_copy(uint32_t id);
++
++/*
++ * Publish fresh wired kernel memory as an IOSurface (used by AppleCLCD on
++ * santoni because the 24-bit BGR panel cannot be published directly as a
++ * 32-bit BGRA IOSurface).
++ */
++SantoniSurface *santoni_surface_create_buffer(uint32_t width, uint32_t height,
++    uint32_t bytesPerRow, uint32_t pixelFormat);
++
++/*
++ * Create an IOSurfaceSendRight user client bound to `surface`, attached to
++ * `provider`. Used by IOCoreSurfaceRoot::newUserClient(type = surface_id)
++ * (IOSurfaceCreateMachPort) and AppleCLCD::newUserClient(type = 3)
++ * (IOMobileFramebufferGetLayerDefaultSurface).
++ */
++IOReturn santoni_surface_new_send_right(IOService *provider, SantoniSurface *surface,
++    task_t owningTask, void *securityID, IOUserClient **handler);
++
++#endif /* ARM64_BOARD_CONFIG_SANTONI */
++#endif /* _SANTONI_SURFACE_H */
+diff --git a/iokit/KernelConfigTables.cpp b/iokit/KernelConfigTables.cpp
+index 5a8bbbe..aa1742f 100644
+--- a/iokit/KernelConfigTables.cpp
++++ b/iokit/KernelConfigTables.cpp
+@@ -57,6 +57,16 @@ const char * gIOKernelConfigTables =
+ "     'IOProviderClass' = IOResources;"
+ "     'IOMatchCategory' = IOWatchdog;"
+ "   },"
++"   {"
++"     'IOClass'         = IOCoreSurfaceRoot;"
++"     'IOProviderClass' = IOResources;"
++"     'IOMatchCategory' = IOCoreSurfaceRoot;"
++"   },"
++"   {"
++"     'IOClass'         = AppleCLCD;"
++"     'IOProviderClass' = IOPlatformDevice;"
++"     'IONameMatch'     = 'sweet,display';"
++"   },"
+ #endif
+ "   {"
+ "     'IOClass'         = IOPanicPlatform;"
+diff --git a/iokit/conf/files.arm64 b/iokit/conf/files.arm64
+index 84863d8..6d70b72 100644
+--- a/iokit/conf/files.arm64
++++ b/iokit/conf/files.arm64
+@@ -9,3 +9,5 @@ iokit/Kernel/SantoniCPU.cpp					optional iokitcpp
+ iokit/Kernel/SantoniEntitlements.cpp				optional iokitcpp
+ iokit/Kernel/SantoniKeyStore.cpp				optional iokitcpp
+ iokit/Kernel/SantoniWatchdog.cpp				optional iokitcpp
++iokit/Kernel/SantoniSurface.cpp					optional iokitcpp
++iokit/Kernel/SantoniFramebuffer.cpp				optional iokitcpp
+diff --git a/pexpert/arm/pe_serial.c b/pexpert/arm/pe_serial.c
+index c341021..a1fea84 100644
+--- a/pexpert/arm/pe_serial.c
++++ b/pexpert/arm/pe_serial.c
+@@ -665,6 +665,9 @@ static struct pe_serial_functions dockchannel_uart_serial_functions =
+ #endif /* DOCKCHANNEL_UART */
+ 
+ #if defined(ARM64_BOARD_CONFIG_SANTONI)
++extern unsigned panic_active(void);
++int santoni_console_muted = 0;
++
+ static void
+ santoni_fbcon_init(void)
+ {
+@@ -679,6 +682,9 @@ santoni_fbcon_tr0(void)
+ static void
+ santoni_fbcon_td0(int c)
+ {
++	if (santoni_console_muted && !panic_active()) {
++		return;
++	}
+ 	santoni_early_putc((char)c);
+ }
+ 
