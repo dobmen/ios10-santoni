@@ -1,0 +1,143 @@
+diff --git a/bsd/kern/santoni_amfi.c b/bsd/kern/santoni_amfi.c
+index 1f102b9..2a3db3d 100644
+--- a/bsd/kern/santoni_amfi.c
++++ b/bsd/kern/santoni_amfi.c
+@@ -4,19 +4,23 @@
+  * 1. "Santoni AMFI": marks validated binaries CS_SIGNED, marks binaries on
+  *    MNT_ROOTFS as CS_PLATFORM_BINARY, and parses embedded XML entitlements
+  *    into csblob->csb_entitlements via OSUnserializeXML().
+- * 2. "Sandbox": handles __mac_syscall("Sandbox", ...) so launchd, backboardd,
+- *    tccd, and SpringBoard do not fail with ENOPOLICY / Sandbox restriction.
++ * 2. "Sandbox": handles __mac_syscall("Sandbox", ...) with the exact iOS 10.3.3
++ *    libsystem_sandbox.dylib ABI (both arm64 and armv7s use 64-bit argument
++ *    slots and expect copyout of result/token/handle pointers) and grants
++ *    PRIV_WORK_INTERVAL for non-root UIKit/CoreAnimation clients.
+  */
+ #if defined(ARM64_BOARD_CONFIG_SANTONI)
+ #include <sys/types.h>
+ #include <stdint.h>
+ #include <sys/param.h>
+ #include <kern/cs_blobs.h>
++#include <kern/misc_protos.h>
+ #include <libkern/libkern.h>
+ #include <security/mac_policy.h>
+ #include <sys/codesign.h>
+ #include <sys/errno.h>
+ #include <sys/mount.h>
++#include <sys/priv.h>
+ #include <sys/proc.h>
+ #include <sys/systm.h>
+ #include <sys/vnode.h>
+@@ -63,8 +67,24 @@ santoni_amfi_vnode_check_signature(struct vnode *vp, __unused struct label *labe
+ 
+ static uint64_t santoni_sandbox_seen;
+ 
++/*
++ * iOS 10.3.3 (14G60) libsystem_sandbox.dylib ABI (verified on both arm64 and
++ * armv7s — both architectures pass 64-bit uint64_t parameter arrays):
++ *   op 2  (sandbox_check / _by_audit_token / _by_uniqueid):
++ *         args[0] = uint64_t *result_ptr (uninitialized stack slot!).
++ *         Userspace returns (*(uint64_t *)result_ptr != 0) ? 1 : 0.
++ *         Must copyout 0 to *result_ptr so checks return ALLOWED (0).
++ *   op 4  (sandbox_container_path_for_pid):
++ *         ENOENT => not in a container (__sandbox_in_a_container() == 0).
++ *   op 5  (sandbox_extension_issue_*):
++ *         args[4] = char *out_buf (malloc(0x800)). Writing "invalid\0" matches
++ *         Apple's SANDBOX_EXTENSION_NO_REPORT dummy token, which
++ *         sandbox_extension_consume() short-circuits to handle 0.
++ *   op 6  (sandbox_extension_consume):
++ *         args[2] = int64_t *out_handle. Write handle 1 and return 0.
++ */
+ static int
+-santoni_sandbox_syscall(struct proc *p, int call, __unused user_addr_t arg)
++santoni_sandbox_syscall(struct proc *p, int call, user_addr_t arg)
+ {
+ 	if (call >= 0 && call < 64 && !(santoni_sandbox_seen & (1ULL << call))) {
+ 		santoni_sandbox_seen |= 1ULL << call;
+@@ -73,16 +93,76 @@ santoni_sandbox_syscall(struct proc *p, int call, __unused user_addr_t arg)
+ 		printf("SANTONI Sandbox: %s op %d\n", name, call);
+ 	}
+ 	switch (call) {
++	case 2: {       /* sandbox_check / sandbox_check_by_audit_token */
++		uint64_t result_ptr = 0;
++		uint64_t allow = 0;
++		if (arg != 0 &&
++		    copyin(arg, (char *)&result_ptr, sizeof(result_ptr)) == 0 &&
++		    result_ptr != 0) {
++			(void)copyout(&allow, (user_addr_t)result_ptr, sizeof(allow));
++		}
++		return 0;
++	}
+ 	case 4:         /* container path */
+-	case 5:         /* extension issue */
+-	case 6:         /* extension consume */
+ 	case 0x43:      /* container expected */
+ 		return ENOENT;
++	case 5: {       /* extension issue: args[4] = out_buf (2048 bytes) */
++		uint64_t args[5] = { 0 };
++		static const char dummy_tok[8] = "invalid";
++		if (arg == 0 || copyin(arg, (char *)args, sizeof(args)) != 0 || args[4] == 0) {
++			return ENOENT;
++		}
++		if (copyout(dummy_tok, (user_addr_t)args[4], sizeof(dummy_tok)) != 0) {
++			return EFAULT;
++		}
++		return 0;
++	}
++	case 6: {       /* extension consume: args[2] = out_handle_ptr */
++		uint64_t args[3] = { 0 };
++		uint64_t handle = 1;
++		if (arg == 0 || copyin(arg, (char *)args, sizeof(args)) != 0 || args[2] == 0) {
++			return ENOENT;
++		}
++		if (copyout(&handle, (user_addr_t)args[2], sizeof(handle)) != 0) {
++			return EFAULT;
++		}
++		return 0;
++	}
+ 	default:
+ 		return 0;
+ 	}
+ }
+ 
++#define SANTONI_PRIV_LOG_MAX 32
++static struct {
++	int  priv;
++	char name[20];
++} santoni_priv_logged[SANTONI_PRIV_LOG_MAX];
++static int santoni_priv_logged_count;
++
++static int
++santoni_sandbox_priv_grant(kauth_cred_t cred __unused, int priv)
++{
++	if (priv == PRIV_WORK_INTERVAL) {
++		return 0;
++	}
++	char name[20];
++	proc_selfname(name, sizeof(name));
++	for (int i = 0; i < santoni_priv_logged_count; i++) {
++		if (santoni_priv_logged[i].priv == priv &&
++		    strncmp(santoni_priv_logged[i].name, name, sizeof(name)) == 0) {
++			return EPERM;
++		}
++	}
++	if (santoni_priv_logged_count < SANTONI_PRIV_LOG_MAX) {
++		santoni_priv_logged[santoni_priv_logged_count].priv = priv;
++		strlcpy(santoni_priv_logged[santoni_priv_logged_count].name, name, sizeof(name));
++		santoni_priv_logged_count++;
++		printf("SANTONI Sandbox: %s priv %d denied\n", name, priv);
++	}
++	return EPERM;
++}
++
+ static struct mac_policy_ops santoni_amfi_mac_ops = {
+ 	.mpo_vnode_check_signature = santoni_amfi_vnode_check_signature,
+ };
+@@ -98,6 +178,7 @@ static mac_policy_handle_t santoni_amfi_mac_handle;
+ 
+ static struct mac_policy_ops santoni_sandbox_mac_ops = {
+ 	.mpo_policy_syscall = santoni_sandbox_syscall,
++	.mpo_priv_grant = santoni_sandbox_priv_grant,
+ };
+ 
+ static struct mac_policy_conf santoni_sandbox_mac_conf = {
