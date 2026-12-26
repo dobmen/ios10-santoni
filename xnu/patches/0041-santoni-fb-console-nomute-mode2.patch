@@ -1,0 +1,62 @@
+diff --git a/bsd/dev/santoni_sample.c b/bsd/dev/santoni_sample.c
+index 3bdf986..f73ebbe 100644
+--- a/bsd/dev/santoni_sample.c
++++ b/bsd/dev/santoni_sample.c
+@@ -20,6 +20,7 @@
+ extern task_t proc_task(proc_t);
+ extern int hz;
+ extern int santoni_console_muted;
++extern volatile uint32_t santoni_fb_swaps;
+ extern void santoni_early_clear_screen(void);
+ extern void santoni_early_puts(const char *s);
+ extern void santoni_sample_task(const char *name, int pid, task_t task);
+@@ -168,8 +169,9 @@ santoni_sample_thread(__unused void *arg, __unused wait_result_t wr)
+ 		if (tick > 0 && (tick % 12) == 0) {
+ 			struct sample_ctx ctx;
+ 			bzero(&ctx, sizeof(ctx));
+-			printf("SMP --- sample %d (bb exec=%u exit=%u rv=0x%x) ---\n",
+-			    tick / 12, santoni_bb_execs, santoni_bb_exits, santoni_bb_last_rv);
++			printf("SMP --- sample %d (bb exec=%u exit=%u rv=0x%x swaps=%u) ---\n",
++			    tick / 12, santoni_bb_execs, santoni_bb_exits, santoni_bb_last_rv,
++			    santoni_fb_swaps);
+ 			proc_iterate(PROC_ALLPROCLIST, santoni_sample_proc, &ctx, NULL, NULL);
+ 			if (ctx.matched == 0) {
+ 				printf("SMP procs(%d):%s\n", ctx.total, ctx.list);
+diff --git a/iokit/Kernel/SantoniFramebuffer.cpp b/iokit/Kernel/SantoniFramebuffer.cpp
+index 0efb292..e833401 100644
+--- a/iokit/Kernel/SantoniFramebuffer.cpp
++++ b/iokit/Kernel/SantoniFramebuffer.cpp
+@@ -50,6 +50,9 @@
+ #include <sys/proc.h>
+ 
+ extern "C" int santoni_console_muted; /* pexpert/arm/pe_serial.c */
++extern "C" volatile uint32_t santoni_fb_swaps;
++volatile uint32_t santoni_fb_swaps = 0;
++static int santoni_fb_console_mode = 0;
+ extern "C" void santoni_bb_append_event(const char *line);
+ 
+ enum {
+@@ -413,11 +416,11 @@ AppleCLCD::swap(const uint8_t *rec)
+ 	uint32_t mask = get32(rec, 0xc0);
+ 	bool drew = false;
+ 
++	__atomic_add_fetch(&santoni_fb_swaps, 1u, __ATOMIC_RELAXED);
+ 	if (!fConsolePaused) {
+-		int keep_console = 0;
+ 		fConsolePaused = true;
+-		(void)PE_parse_boot_argn("santoni_fb_console", &keep_console, sizeof(keep_console));
+-		if (keep_console == 0) {
++		(void)PE_parse_boot_argn("santoni_fb_console", &santoni_fb_console_mode, sizeof(santoni_fb_console_mode));
++		if (santoni_fb_console_mode == 0) {
+ 			IOLog("SANTONI FB: first GUI swap, muting kernel text console\n");
+ 			santoni_console_muted = 1;
+ 		}
+@@ -480,7 +483,7 @@ AppleCLCD::swap(const uint8_t *rec)
+ 		}
+ 		s->release();
+ 	}
+-	if (drew || mask != 0) {
++	if ((drew || mask != 0) && santoni_fb_console_mode < 2) {
+ 		blitPanel();
+ 	}
+ }
