@@ -1,8 +1,8 @@
 diff --git a/bsd/kern/santoni_amfi.c b/bsd/kern/santoni_amfi.c
-index 1f102b9..2a3db3d 100644
+index 1f102b9..cdbd036 100644
 --- a/bsd/kern/santoni_amfi.c
 +++ b/bsd/kern/santoni_amfi.c
-@@ -4,19 +4,23 @@
+@@ -4,8 +4,10 @@
   * 1. "Santoni AMFI": marks validated binaries CS_SIGNED, marks binaries on
   *    MNT_ROOTFS as CS_PLATFORM_BINARY, and parses embedded XML entitlements
   *    into csblob->csb_entitlements via OSUnserializeXML().
@@ -15,12 +15,7 @@ index 1f102b9..2a3db3d 100644
   */
  #if defined(ARM64_BOARD_CONFIG_SANTONI)
  #include <sys/types.h>
- #include <stdint.h>
- #include <sys/param.h>
- #include <kern/cs_blobs.h>
-+#include <kern/misc_protos.h>
- #include <libkern/libkern.h>
- #include <security/mac_policy.h>
+@@ -17,6 +19,7 @@
  #include <sys/codesign.h>
  #include <sys/errno.h>
  #include <sys/mount.h>
@@ -28,7 +23,7 @@ index 1f102b9..2a3db3d 100644
  #include <sys/proc.h>
  #include <sys/systm.h>
  #include <sys/vnode.h>
-@@ -63,8 +67,24 @@ santoni_amfi_vnode_check_signature(struct vnode *vp, __unused struct label *labe
+@@ -63,8 +66,24 @@ santoni_amfi_vnode_check_signature(struct vnode *vp, __unused struct label *labe
  
  static uint64_t santoni_sandbox_seen;
  
@@ -54,7 +49,7 @@ index 1f102b9..2a3db3d 100644
  {
  	if (call >= 0 && call < 64 && !(santoni_sandbox_seen & (1ULL << call))) {
  		santoni_sandbox_seen |= 1ULL << call;
-@@ -73,16 +93,76 @@ santoni_sandbox_syscall(struct proc *p, int call, __unused user_addr_t arg)
+@@ -73,16 +92,76 @@ santoni_sandbox_syscall(struct proc *p, int call, __unused user_addr_t arg)
  		printf("SANTONI Sandbox: %s op %d\n", name, call);
  	}
  	switch (call) {
@@ -133,7 +128,7 @@ index 1f102b9..2a3db3d 100644
  static struct mac_policy_ops santoni_amfi_mac_ops = {
  	.mpo_vnode_check_signature = santoni_amfi_vnode_check_signature,
  };
-@@ -98,6 +178,7 @@ static mac_policy_handle_t santoni_amfi_mac_handle;
+@@ -98,6 +177,7 @@ static mac_policy_handle_t santoni_amfi_mac_handle;
  
  static struct mac_policy_ops santoni_sandbox_mac_ops = {
  	.mpo_policy_syscall = santoni_sandbox_syscall,
