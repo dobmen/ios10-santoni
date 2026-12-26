@@ -82,7 +82,7 @@ new file mode 100644
 index 0000000..c250465
 --- /dev/null
 +++ b/bsd/kern/santoni_pthread_init.c
-@@ -0,0 +1,20 @@
+@@ -0,0 +1,22 @@
 +/* Built-in provider: Apple OSS libpthread-301.1.6, paired with xnu-4570.1.46. */
 +#if defined(ARM64_BOARD_CONFIG_SANTONI)
 +#include "santoni_pthread_compat.h"
@@ -90,6 +90,8 @@ index 0000000..c250465
 +
 +_Static_assert(sizeof(struct ksyn_waitq_element) == 56,
 +    "update SANTONI ksyn_waitq_element opaque size in bsd/sys/pthread_internal.h");
++
++#include <sys/systm.h>
 +
 +void santoni_pthread_register(void);
 +

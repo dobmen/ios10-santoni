@@ -196,11 +196,12 @@ new file mode 100644
 index 0000000..9a93f0a
 --- /dev/null
 +++ b/bsd/santoni_hfs/santoni_hfs_iokit.c
-@@ -0,0 +1,108 @@
+@@ -0,0 +1,109 @@
 +/*
 + * Built-in replacement for HFS's IOKit kext glue (core/hfs_iokit.cpp and
 + * hfs_encodings/hfs_encodings_kext.cpp) on SANTONI.
 + */
++#include <stdbool.h>
 +#include <libkern/OSKextLib.h>
 +#include <pexpert/pexpert.h>
 +#include <sys/sysctl.h>

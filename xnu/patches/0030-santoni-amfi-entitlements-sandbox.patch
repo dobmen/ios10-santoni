@@ -32,7 +32,7 @@ new file mode 100644
 index 0000000..0773d15
 --- /dev/null
 +++ b/bsd/kern/santoni_amfi.c
-@@ -0,0 +1,122 @@
+@@ -0,0 +1,125 @@
 +/*
 + * Built-in AMFI + permissive Sandbox MACF policies for SANTONI (xnu-4570.1.46).
 + *
@@ -43,6 +43,9 @@ index 0000000..0773d15
 + *    tccd, and SpringBoard do not fail with ENOPOLICY / Sandbox restriction.
 + */
 +#if defined(ARM64_BOARD_CONFIG_SANTONI)
++#include <sys/types.h>
++#include <stdint.h>
++#include <sys/param.h>
 +#include <kern/cs_blobs.h>
 +#include <libkern/libkern.h>
 +#include <security/mac_policy.h>
