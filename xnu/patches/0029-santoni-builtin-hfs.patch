@@ -193,7 +193,7 @@ index 0000000..56f7fe9
 +#endif /* SANTONI_HFS_COMPAT_H */
 diff --git a/bsd/santoni_hfs/santoni_hfs_iokit.c b/bsd/santoni_hfs/santoni_hfs_iokit.c
 new file mode 100644
-index 0000000..9a93f0a
+index 0000000..ae7c786
 --- /dev/null
 +++ b/bsd/santoni_hfs/santoni_hfs_iokit.c
 @@ -0,0 +1,109 @@
@@ -355,16 +355,16 @@ index 2fa1589..4119617 100644
  options		FIFO		# fifo support			# <fifo>
  options		FDESC		# fdesc_fs support		# <fdesc>
  options		DEVFS		# devfs support			# <devfs>
-diff --git a/config/MASTER.arm64 b/config/MASTER.arm64
-index ae4eb49..0e06d36 100644
---- a/config/MASTER.arm64
-+++ b/config/MASTER.arm64
-@@ -24,7 +24,7 @@
- #  BSD_RELEASE =    [ BSD_BASE no_printf_str no_kprintf_str secure_kernel ]
- #  BSD_DEV =        [ BSD_BASE config_imageboot config_coredump pgo config_vnguard ]
- #  BSD_DEBUG =      [ BSD_BASE config_imageboot config_coredump pgo config_vnguard ]
--#  FILESYS_BASE =   [ devfs fifo fs_compression config_protect config_fse routefs quota namedstreams ]
-+#  FILESYS_BASE =   [ devfs fifo santoni_hfs fs_compression config_protect config_fse routefs quota namedstreams ]
+diff --git a/config/MASTER.arm64.santoni b/config/MASTER.arm64.santoni
+index 0e87201..6606284 100644
+--- a/config/MASTER.arm64.santoni
++++ b/config/MASTER.arm64.santoni
+@@ -15,7 +15,7 @@
+ #  BSD_RELEASE =    [ BSD_BASE no_printf_str no_kprintf_str ]
+ #  BSD_DEV =        [ BSD_BASE config_imageboot config_coredump config_vnguard ]
+ #  BSD_DEBUG =      [ BSD_BASE config_imageboot config_coredump config_vnguard ]
+-#  FILESYS_BASE =   [ devfs fifo mockfs fs_compression config_protect config_fse routefs quota namedstreams ]
++#  FILESYS_BASE =   [ devfs fifo mockfs santoni_hfs fs_compression config_protect config_fse routefs quota namedstreams ]
  #  FILESYS_RELEASE= [ FILESYS_BASE ]
  #  FILESYS_DEV =    [ FILESYS_BASE fdesc ]
  #  FILESYS_DEBUG =  [ FILESYS_BASE fdesc ]
