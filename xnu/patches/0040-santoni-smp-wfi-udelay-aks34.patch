@@ -1,0 +1,219 @@
+diff --git a/bsd/dev/mem.c b/bsd/dev/mem.c
+index 9cf0ff7..80389a2 100644
+--- a/bsd/dev/mem.c
++++ b/bsd/dev/mem.c
+@@ -163,7 +163,7 @@ santoni_null_tee(char *name, size_t len)
+ {
+ 	if (!santoni_null_parsed) {
+ 		if (!PE_parse_boot_argn("santoni_null", santoni_null_names, sizeof(santoni_null_names))) {
+-			strlcpy(santoni_null_names, "backboardd,SpringBoard", sizeof(santoni_null_names));
++			strlcpy(santoni_null_names, "backboardd,SpringBoard,com.apple.datami,logd", sizeof(santoni_null_names));
+ 		}
+ 		santoni_null_parsed = 1;
+ 	}
+diff --git a/bsd/dev/santoni_sdhci.c b/bsd/dev/santoni_sdhci.c
+index 0b90656..609bd9b 100644
+--- a/bsd/dev/santoni_sdhci.c
++++ b/bsd/dev/santoni_sdhci.c
+@@ -60,6 +60,21 @@ extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
+ /* osfmk/arm/machine_routines.h, not exported to the BSD layer */
+ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+ 
++/*
++ * Busy-wait microsecond hardware poll: never yield into the scheduler on
++ * 1 us SDHCI register polls (SantoniCPU sets no powergate_latency so ordinary
++ * delay(1) can sleep on every poll iteration).
++ */
++static void
++santoni_udelay(uint32_t usecs)
++{
++	uint64_t deadline = 0;
++	clock_interval_to_deadline(usecs, NSEC_PER_USEC, &deadline);
++	while (mach_absolute_time() < deadline) {
++		__asm__ volatile("yield" ::: "memory");
++	}
++}
++
+ /* ------------------------------------------------- SDHCI standard registers */
+ #define SDHCI_BLOCK_SIZE        0x04
+ #define SDHCI_BLOCK_COUNT       0x06
+@@ -409,7 +424,7 @@ sdhci_poll_state(uint32_t mask, uint64_t timeout_ns)
+ 		if (mach_absolute_time() > deadline) {
+ 			return ETIMEDOUT;
+ 		}
+-		delay(1);
++		santoni_udelay(1);
+ 	}
+ 	return 0;
+ }
+@@ -498,7 +513,7 @@ sdhci_cmd(uint8_t index, uint32_t arg, uint16_t tr_mode, uint16_t flags,
+ 			    (unsigned long long)se.last_cmd_ns);
+ 			return ETIMEDOUT;
+ 		}
+-		delay(1);
++		santoni_udelay(1);
+ 	}
+ }
+ 
+@@ -524,7 +539,7 @@ sdhci_wait_data(uint32_t bit)
+ 		if (mach_absolute_time() > deadline) {
+ 			return ETIMEDOUT;
+ 		}
+-		delay(1);
++		santoni_udelay(1);
+ 	}
+ }
+ 
+@@ -549,7 +564,7 @@ sdhci_wait_transfer_complete(void)
+ 		if (mach_absolute_time() > deadline) {
+ 			return ETIMEDOUT;
+ 		}
+-		delay(1);
++		santoni_udelay(1);
+ 	}
+ }
+ 
+@@ -577,7 +592,7 @@ sdhci_reset_paths(void)
+ 			    hc_rd8(SDHCI_SOFTWARE_RESET));
+ 			return ETIMEDOUT;
+ 		}
+-		delay(1);
++		santoni_udelay(1);
+ 	}
+ 	hc_wr(SDHCI_INT_STATUS, hc_rd(SDHCI_INT_STATUS));
+ 	return 0;
+@@ -1010,7 +1025,7 @@ sdhci_pwrctl_ack(const char *what, bool wait)
+ 			if (pending) {
+ 				break;
+ 			}
+-			delay(1);
++			santoni_udelay(1);
+ 		} while (mach_absolute_time() <= deadline);
+ 	} else {
+ 		pending = core_rd(CORE_PWRCTL_STATUS) & CORE_PWRCTL_INT_MASK;
+@@ -1042,7 +1057,7 @@ sdhci_pwrctl_ack(const char *what, bool wait)
+ 		}
+ 		core_wr(CORE_PWRCTL_CLEAR, pending);
+ 		core_wr(CORE_PWRCTL_CTL, ack);
+-		delay(1);
++		santoni_udelay(1);
+ 	}
+ 	printf("SANTONI SDHCI: PWRCTL %s did not clear (STATUS 0x%08x): "
+ 	    "power handshake failed\n", what, core_rd(CORE_PWRCTL_STATUS));
+@@ -1106,7 +1121,7 @@ sdhci_enable_card_clock(void)
+ 			    "dead\n", clk);
+ 			return ETIMEDOUT;
+ 		}
+-		delay(1);
++		santoni_udelay(1);
+ 	}
+ 
+ 	/* Read-modify-write: INT_STABLE is a status bit, never written back. */
+@@ -1149,7 +1164,7 @@ sdhci_gcc_set_apps(const struct santoni_gcc_rate *r)
+ 	}
+ 
+ 	hc_wr16(SDHCI_CLOCK_CONTROL, 0);
+-	delay(1);
++	santoni_udelay(1);
+ 
+ 	cmd = gcc_rd(GCC_SDCC1_APPS_CMD_RCGR);
+ 	cfg = gcc_rd(GCC_SDCC1_APPS_CFG_RCGR);
+@@ -1184,7 +1199,7 @@ sdhci_gcc_set_apps(const struct santoni_gcc_rate *r)
+ 			    gcc_rd(GCC_SDCC1_APPS_CMD_RCGR));
+ 			return ETIMEDOUT;
+ 		}
+-		delay(1);
++		santoni_udelay(1);
+ 	}
+ 
+ 	printf("SANTONI SDHCI: GCC sdcc1_apps now: CMD 0x%08x CFG 0x%08x "
+@@ -1323,7 +1338,7 @@ sdhci_take_over(void)
+ 			    hc_rd8(SDHCI_SOFTWARE_RESET));
+ 			return ETIMEDOUT;
+ 		}
+-		delay(1);
++		santoni_udelay(1);
+ 	}
+ 	/* RESET_ALL turns off bus power; acknowledge the BUS_OFF request */
+ 	(void)sdhci_pwrctl_ack("BUS_OFF", true);
+diff --git a/bsd/kern/santoni_amfi.c b/bsd/kern/santoni_amfi.c
+index cdbd036..afaa33a 100644
+--- a/bsd/kern/santoni_amfi.c
++++ b/bsd/kern/santoni_amfi.c
+@@ -145,6 +145,9 @@ santoni_sandbox_priv_grant(kauth_cred_t cred __unused, int priv)
+ 	if (priv == PRIV_WORK_INTERVAL) {
+ 		return 0;
+ 	}
++	if (priv == PRIV_GLOBAL_PROC_INFO) {
++		return EPERM;
++	}
+ 	char name[20];
+ 	proc_selfname(name, sizeof(name));
+ 	for (int i = 0; i < santoni_priv_logged_count; i++) {
+diff --git a/iokit/Kernel/SantoniFramebuffer.cpp b/iokit/Kernel/SantoniFramebuffer.cpp
+index 5479300..0efb292 100644
+--- a/iokit/Kernel/SantoniFramebuffer.cpp
++++ b/iokit/Kernel/SantoniFramebuffer.cpp
+@@ -224,7 +224,12 @@ AppleCLCD::start(IOService *provider)
+ 	}
+ 	fVsync->setTimeoutUS(SANTONI_FB_VSYNC_US);
+ 
+-	uint32_t accelOn = 1;
++	/*
++	 * iOS 10.3.3 OpenGLES / libGFXShared crashes in CFStringGetLength(NULL)
++	 * if an empty IOAcceleratorES without IOGLESBundleName is present, and
++	 * handles its absence cleanly without polling. Keep opt-in via santoni_accel=1.
++	 */
++	uint32_t accelOn = 0;
+ 	(void)PE_parse_boot_argn("santoni_accel", &accelOn, sizeof(accelOn));
+ 	if (accelOn) {
+ 		IOAcceleratorES *accel = OSTypeAlloc(IOAcceleratorES);
+diff --git a/iokit/Kernel/SantoniKeyStore.cpp b/iokit/Kernel/SantoniKeyStore.cpp
+index ac0ba4f..6c72c52 100644
+--- a/iokit/Kernel/SantoniKeyStore.cpp
++++ b/iokit/Kernel/SantoniKeyStore.cpp
+@@ -29,6 +29,7 @@ enum {
+ 	kAKSGetDeviceState    = 17,
+ 	kAKSAssertHold        = 26,
+ 	kAKSAssertDrop        = 27,
++	kAKSGetConfig         = 34,
+ 	kAKSGetExtDeviceState = 35,
+ 	kAKSUnloadSessionBags = 55,
+ 	kAKSAssertConsume     = 101,
+@@ -187,6 +188,7 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
+ 		args->scalarOutput[0] = SANTONI_AKS_LOCK_STATE;
+ 		args->scalarOutputCount = 1;
+ 		break;
++	case kAKSGetConfig:
+ 	case kAKSNotifyStateIsSet:
+ 		if (out_scalars < 1) {
+ 			ret = kIOReturnBadArgument;
+diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
+index 694712d..111c5f8 100644
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -261,7 +261,14 @@ cpu_idle(void)
+ #endif /* MONOTONIC */
+ 
+ 	if (wfi) {
++#if !defined(ARM64_BOARD_CONFIG_SANTONI)
++		/*
++		 * Santoni Cortex-A53 uses coherent caches and plain WFI (no power
++		 * collapse). Whole-cache set/way flush/invalidate on every WFI is
++		 * unsafe under SMP and stalls cross-core wakeups.
++		 */
+ 		platform_cache_idle_enter();
++#endif
+ 
+ #if DEVELOPMENT || DEBUG
+ 		// When simulating wfi overhead,
+@@ -307,7 +314,9 @@ cpu_idle(void)
+ 		}
+ #endif /* DEVELOPMENT || DEBUG */
+ 
++#if !defined(ARM64_BOARD_CONFIG_SANTONI)
+ 		platform_cache_idle_exit();
++#endif
+ 	}
+ 
+ 	ClearIdlePop(TRUE);
