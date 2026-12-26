@@ -1,0 +1,343 @@
+diff --git a/bsd/dev/mem.c b/bsd/dev/mem.c
+index 2b133e6..9954fc1 100644
+--- a/bsd/dev/mem.c
++++ b/bsd/dev/mem.c
+@@ -85,6 +85,9 @@
+ #include <vm/vm_kern.h>		/* for kernel_map */
+ 
+ #include <pexpert/pexpert.h>	/* for PE_parse_boot_argn */
++#if defined(__arm64__)
++#include <pexpert/arm64/board_config.h>
++#endif
+ 
+ boolean_t iskmemdev(dev_t dev);
+ 
+@@ -150,6 +153,37 @@ mmioctl(dev_t dev, u_long cmd, __unused caddr_t data,
+ 	return (0);
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_SANTONI)
++extern void santoni_bb_append_event(const char *line);
++static char santoni_null_names[128];
++static int santoni_null_parsed;
++
++static bool
++santoni_null_tee(char *name, size_t len)
++{
++	if (!santoni_null_parsed) {
++		if (!PE_parse_boot_argn("santoni_null", santoni_null_names, sizeof(santoni_null_names))) {
++			strlcpy(santoni_null_names, "backboardd,SpringBoard", sizeof(santoni_null_names));
++		}
++		santoni_null_parsed = 1;
++	}
++	proc_selfname(name, (int)len);
++	size_t n = strlen(name);
++	for (const char *t = santoni_null_names; *t;) {
++		const char *end = strchr(t, ',');
++		size_t tl = end ? (size_t)(end - t) : strlen(t);
++		if (tl == n && n > 0 && strncmp(t, name, n) == 0) {
++			return true;
++		}
++		if (!end) {
++			break;
++		}
++		t = end + 1;
++	}
++	return false;
++}
++#endif
++
+ int
+ mmrw(dev_t dev, struct uio *uio, enum uio_rw rw)
+ {
+@@ -209,6 +243,28 @@ mmrw(dev_t dev, struct uio *uio, enum uio_rw rw)
+ 		case 2:
+ 			if (rw == UIO_READ)
+ 				return (0);
++#if defined(ARM64_BOARD_CONFIG_SANTONI)
++			{
++				char name[32];
++				if (santoni_null_tee(name, sizeof(name))) {
++					char buf[200];
++					c = MIN((unsigned int)uio_curriovlen(uio), (unsigned int)(sizeof(buf) - 1));
++					error = uiomove(buf, (int)c, uio);
++					if (error) {
++						break;
++					}
++					buf[c] = '\0';
++					printf("|%s| %s%s", name, buf,
++					    (c > 0 && buf[c - 1] == '\n') ? "" : "\n");
++					if (strcmp(name, "backboardd") == 0) {
++						char rec[220];
++						snprintf(rec, sizeof(rec), "|bb| %s", buf);
++						santoni_bb_append_event(rec);
++					}
++					continue;
++				}
++			}
++#endif
+ 			c = uio_curriovlen(uio);
+ 
+ 			error = 0; /* Always succeeds, always consumes all input */
+diff --git a/bsd/dev/santoni_sample.c b/bsd/dev/santoni_sample.c
+index 64698b7..4de2dd5 100644
+--- a/bsd/dev/santoni_sample.c
++++ b/bsd/dev/santoni_sample.c
+@@ -1,7 +1,10 @@
+ /*
+- * SANTONI process sampler: periodically prints where backboardd / SpringBoard
+- * threads are sitting (user PC/LR/FP backtrace + shared cache slide), plus
+- * alive process summary if neither is running yet. Stops once GUI swaps.
++ * SANTONI process sampler & persistent backboardd diagnostic buffer:
++ * - Records backboardd /dev/null stderr writes, IOKit matches/opens, and
++ *   full crash trace into dedicated static buffers.
++ * - Periodically prints where backboardd / SpringBoard threads are sitting.
++ * - If backboardd exits/crashes, prints the full pinned BB EVENTS + BB CRASH
++ *   summary and stops sampling so it never scrolls off the framebuffer console.
+  */
+ #include <pexpert/arm64/board_config.h>
+ 
+@@ -19,12 +22,59 @@ extern int hz;
+ extern int santoni_console_muted;
+ extern void santoni_sample_task(const char *name, int pid, task_t task);
+ extern void santoni_sample_start(void);
++extern void santoni_bb_append_event(const char *line);
++extern void santoni_bb_append_crash(const char *line);
+ 
+ volatile uint32_t santoni_bb_execs = 0;
+ volatile uint32_t santoni_bb_exits = 0;
+ volatile uint32_t santoni_bb_last_rv = 0;
+ static char santoni_sample_names[128];
+ 
++static char santoni_bb_events[1400];
++static int santoni_bb_events_len;
++static char santoni_bb_crash[1024];
++static int santoni_bb_crash_len;
++
++static void
++santoni_buf_append(char *dst, int *lenp, int cap, const char *line)
++{
++	if (line == NULL || line[0] == '\0') {
++		return;
++	}
++	int cur = *lenp;
++	if (cur >= cap - 2) {
++		return;
++	}
++	int n = (int)strlen(line);
++	int avail = cap - 2 - cur;
++	if (n > avail) {
++		n = avail;
++	}
++	if (n > 0) {
++		memcpy(dst + cur, line, (size_t)n);
++		cur += n;
++		if (dst[cur - 1] != '\n') {
++			dst[cur++] = '\n';
++		}
++		dst[cur] = '\0';
++		*lenp = cur;
++	}
++}
++
++void
++santoni_bb_append_event(const char *line)
++{
++	santoni_buf_append(santoni_bb_events, &santoni_bb_events_len,
++	    (int)sizeof(santoni_bb_events), line);
++}
++
++void
++santoni_bb_append_crash(const char *line)
++{
++	santoni_buf_append(santoni_bb_crash, &santoni_bb_crash_len,
++	    (int)sizeof(santoni_bb_crash), line);
++}
++
+ static bool
+ santoni_sample_wanted(const char *name)
+ {
+@@ -81,8 +131,8 @@ santoni_sample_thread(__unused void *arg, __unused wait_result_t wr)
+ 	if (santoni_sample_names[0] == '-') {
+ 		return;
+ 	}
+-	(void)tsleep(&chan, PZERO, "santonismp", 25 * hz);
+-	for (int i = 0; i < 10; i++) {
++	(void)tsleep(&chan, PZERO, "santonismp", 20 * hz);
++	for (int i = 0; i < 6; i++) {
+ 		if (santoni_console_muted) {
+ 			break;
+ 		}
+@@ -90,11 +140,21 @@ santoni_sample_thread(__unused void *arg, __unused wait_result_t wr)
+ 		bzero(&ctx, sizeof(ctx));
+ 		printf("SMP --- sample %d (bb exec=%u exit=%u rv=0x%x) ---\n",
+ 		    i, santoni_bb_execs, santoni_bb_exits, santoni_bb_last_rv);
++		if (santoni_bb_exits > 0) {
++			if (santoni_bb_events_len > 0) {
++				printf("=== BB EVENTS ===\n%s", santoni_bb_events);
++			}
++			if (santoni_bb_crash_len > 0) {
++				printf("=== BB CRASH ===\n%s", santoni_bb_crash);
++			}
++			printf("=== END BB ===\n");
++			break;
++		}
+ 		proc_iterate(PROC_ALLPROCLIST, santoni_sample_proc, &ctx, NULL, NULL);
+ 		if (i == 0 || ctx.matched == 0) {
+ 			printf("SMP procs(%d):%s\n", ctx.total, ctx.list);
+ 		}
+-		(void)tsleep(&chan, PZERO, "santonismp", 30 * hz);
++		(void)tsleep(&chan, PZERO, "santonismp", 20 * hz);
+ 	}
+ }
+ 
+diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
+index e62a081..52836c1 100644
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -924,16 +924,27 @@ skipcheck:
+ #if defined(ARM64_BOARD_CONFIG_SANTONI)
+ 	if (strcmp(p->p_comm, "backboardd") == 0 || strcmp(p->p_comm, "SpringBoard") == 0) {
+ 		extern volatile uint32_t santoni_bb_exits, santoni_bb_last_rv;
+-		if (strcmp(p->p_comm, "backboardd") == 0) {
++		extern void santoni_bb_append_crash(const char *line);
++		bool is_bb = (strcmp(p->p_comm, "backboardd") == 0);
++		if (is_bb) {
+ 			santoni_bb_exits++;
+ 			santoni_bb_last_rv = (uint32_t)rv;
+ 		}
+-		printf("SANTONI EXIT: %s[%d] rv 0x%x sig %d\n", p->p_comm, p->p_pid, rv, WTERMSIG(rv));
++		char exbuf[160];
++		snprintf(exbuf, sizeof(exbuf), "EXIT %s[%d] rv 0x%x sig %d", p->p_comm, p->p_pid, rv, WTERMSIG(rv));
++		printf("SANTONI %s\n", exbuf);
++		if (is_bb) {
++			santoni_bb_append_crash(exbuf);
++		}
+ 		if (PROC_HAS_EXITREASON(p)) {
+ 			char *desc = launchd_exit_reason_get_string_desc(p->p_exit_reason);
+-			printf("SANTONI EXIT: %s reason ns %u code 0x%llx: %s\n", p->p_comm,
++			snprintf(exbuf, sizeof(exbuf), "REASON ns %u code 0x%llx: %s",
+ 			    p->p_exit_reason->osr_namespace, p->p_exit_reason->osr_code,
+ 			    desc != NULL ? desc : "(none)");
++			printf("SANTONI EXIT: %s %s\n", p->p_comm, exbuf);
++			if (is_bb) {
++				santoni_bb_append_crash(exbuf);
++			}
+ 		}
+ 	}
+ #endif
+diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
+index 6854f23..1acf718 100644
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -2181,6 +2181,13 @@ static kern_return_t internal_io_service_get_matching_services(
+                 iok_lines++;
+                 IOLog("IOK %s: match class=%s name=%s -> %u\n", pname,
+                     pc ? pc->getCStringNoCopy() : "-", nm ? nm->getCStringNoCopy() : "-", cnt);
++                if (strcmp(pname, "backboardd") == 0) {
++                    extern "C" void santoni_bb_append_event(const char *line);
++                    char ev[120];
++                    snprintf(ev, sizeof(ev), "IOK m %s/%s -> %u",
++                        pc ? pc->getCStringNoCopy() : "-", nm ? nm->getCStringNoCopy() : "-", cnt);
++                    santoni_bb_append_event(ev);
++                }
+             }
+         }
+ #endif
+@@ -3482,6 +3489,13 @@ kern_return_t is_io_service_open_extended(
+ 	        open_lines++;
+ 	        IOLog("IOK %s: open %s type %u -> 0x%x\n", pname,
+ 	            service->getMetaClass()->getClassName(), (unsigned)connect_type, (unsigned)res);
++	        if (strcmp(pname, "backboardd") == 0) {
++	            extern "C" void santoni_bb_append_event(const char *line);
++	            char ev[120];
++	            snprintf(ev, sizeof(ev), "IOK o %s t=%u -> 0x%x",
++	                service->getMetaClass()->getClassName(), (unsigned)connect_type, (unsigned)res);
++	            santoni_bb_append_event(ev);
++	        }
+ 	    }
+ 	}
+ #endif
+diff --git a/iokit/Kernel/SantoniKeyStore.cpp b/iokit/Kernel/SantoniKeyStore.cpp
+index 3044695..ac0ba4f 100644
+--- a/iokit/Kernel/SantoniKeyStore.cpp
++++ b/iokit/Kernel/SantoniKeyStore.cpp
+@@ -29,7 +29,9 @@ enum {
+ 	kAKSGetDeviceState    = 17,
+ 	kAKSAssertHold        = 26,
+ 	kAKSAssertDrop        = 27,
++	kAKSGetExtDeviceState = 35,
+ 	kAKSUnloadSessionBags = 55,
++	kAKSAssertConsume     = 101,
+ 	kAKSNotifyStateSet    = 102,
+ 	kAKSNotifyStateIsSet  = 103,
+ };
+@@ -164,6 +166,7 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
+ 	case kAKSLockBag:
+ 	case kAKSAssertHold:
+ 	case kAKSAssertDrop:
++	case kAKSAssertConsume:
+ 	case kAKSUnloadSessionBags:
+ 	case kAKSNotifyStateSet:
+ 		args->scalarOutputCount = 0;
+@@ -193,6 +196,7 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
+ 		args->scalarOutputCount = 1;
+ 		break;
+ 	case kAKSGetDeviceState:
++	case kAKSGetExtDeviceState:
+ 		args->scalarOutputCount = 0;
+ 		ret = santoni_aks_device_state(args);
+ 		break;
+diff --git a/osfmk/kern/exception.c b/osfmk/kern/exception.c
+index 7d36bce..6522f42 100644
+--- a/osfmk/kern/exception.c
++++ b/osfmk/kern/exception.c
+@@ -535,8 +535,15 @@ santoni_crash_log(const char *name, int pid, int sig, uint64_t code, uint64_t su
+ 		slide = vm_shared_region_get_slide(sr);
+ 		vm_shared_region_deallocate(sr);
+ 	}
+-	printf("CRASH %s[%d] sig %d code 0x%llx sub 0x%llx slide 0x%llx\n",
++	extern void santoni_bb_append_crash(const char *line);
++	bool is_bb = (strcmp(name, "backboardd") == 0);
++	char hdr[160];
++	snprintf(hdr, sizeof(hdr), "CRASH %s[%d] sig %d code 0x%llx sub 0x%llx slide 0x%llx",
+ 	    name, pid, sig, code, subcode, slide);
++	printf("%s\n", hdr);
++	if (is_bb) {
++		santoni_bb_append_crash(hdr);
++	}
+ 	if (ss == NULL) {
+ 		return;
+ 	}
+@@ -547,13 +554,18 @@ santoni_crash_log(const char *name, int pid, int sig, uint64_t code, uint64_t su
+ 		return;
+ 	}
+ 	uint64_t fp = get_saved_state_fp(ss);
+-	printf("CRASH %s pc 0x%llx lr 0x%llx sp 0x%llx fp 0x%llx far 0x%llx\n", name,
++	char regs[160];
++	snprintf(regs, sizeof(regs), "CRASH %s pc 0x%llx lr 0x%llx sp 0x%llx fp 0x%llx far 0x%llx", name,
+ 	    get_saved_state_pc(ss), get_saved_state_lr(ss), get_saved_state_sp(ss), fp,
+ 	    (uint64_t)saved_state64(ss)->far);
++	printf("%s\n", regs);
++	if (is_bb) {
++		santoni_bb_append_crash(regs);
++	}
+ 
+-	char line[200];
++	char line[240];
+ 	int n = snprintf(line, sizeof(line), "CRASH %s bt", name);
+-	for (int i = 0; i < 10 && fp != 0 && (fp & 7) == 0 && n < (int)sizeof(line) - 20; i++) {
++	for (int i = 0; i < 12 && fp != 0 && (fp & 7) == 0 && n < (int)sizeof(line) - 20; i++) {
+ 		uint64_t frame[2];
+ 		if (copyin((user_addr_t)fp, frame, sizeof(frame)) != 0) {
+ 			break;
+@@ -565,6 +577,9 @@ santoni_crash_log(const char *name, int pid, int sig, uint64_t code, uint64_t su
+ 		fp = frame[0];
+ 	}
+ 	printf("%s\n", line);
++	if (is_bb) {
++		santoni_bb_append_crash(line);
++	}
+ }
+ 
+ extern void santoni_sample_task(const char *name, int pid, task_t task);
