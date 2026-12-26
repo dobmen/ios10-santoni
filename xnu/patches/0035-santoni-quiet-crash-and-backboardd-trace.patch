@@ -1,0 +1,109 @@
+diff --git a/bsd/dev/santoni_sample.c b/bsd/dev/santoni_sample.c
+index 4d0e7ee..64698b7 100644
+--- a/bsd/dev/santoni_sample.c
++++ b/bsd/dev/santoni_sample.c
+@@ -20,6 +20,9 @@ extern int santoni_console_muted;
+ extern void santoni_sample_task(const char *name, int pid, task_t task);
+ extern void santoni_sample_start(void);
+ 
++volatile uint32_t santoni_bb_execs = 0;
++volatile uint32_t santoni_bb_exits = 0;
++volatile uint32_t santoni_bb_last_rv = 0;
+ static char santoni_sample_names[128];
+ 
+ static bool
+@@ -85,11 +88,11 @@ santoni_sample_thread(__unused void *arg, __unused wait_result_t wr)
+ 		}
+ 		struct sample_ctx ctx;
+ 		bzero(&ctx, sizeof(ctx));
+-		printf("SMP --- sample %d ---\n", i);
++		printf("SMP --- sample %d (bb exec=%u exit=%u rv=0x%x) ---\n",
++		    i, santoni_bb_execs, santoni_bb_exits, santoni_bb_last_rv);
+ 		proc_iterate(PROC_ALLPROCLIST, santoni_sample_proc, &ctx, NULL, NULL);
+-		if (ctx.matched == 0) {
+-			printf("SMP none of (%s) running (%d procs):%s\n",
+-			    santoni_sample_names, ctx.total, ctx.list);
++		if (i == 0 || ctx.matched == 0) {
++			printf("SMP procs(%d):%s\n", ctx.total, ctx.list);
+ 		}
+ 		(void)tsleep(&chan, PZERO, "santonismp", 30 * hz);
+ 	}
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 2a0d7da..3468443 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -789,6 +789,10 @@ set_proc_name(struct image_params *imgp, proc_t p)
+ #if defined(ARM64_BOARD_CONFIG_SANTONI)
+ 	if (strcmp(p->p_comm, "backboardd") == 0 || strcmp(p->p_comm, "SpringBoard") == 0 ||
+ 	    strcmp(p->p_comm, "assertiond") == 0) {
++		extern volatile uint32_t santoni_bb_execs;
++		if (strcmp(p->p_comm, "backboardd") == 0) {
++			santoni_bb_execs++;
++		}
+ 		printf("SANTONI EXEC: %s[%d]\n", p->p_comm, p->p_pid);
+ 	}
+ #endif
+diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
+index 53d64cc..e62a081 100644
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -888,9 +888,23 @@ proc_prepareexit(proc_t p, int rv, boolean_t perf_notify)
+ #if defined(ARM64_BOARD_CONFIG_SANTONI)
+ 		if (p == current_proc()) {
+ 			extern void santoni_crash_log(const char *, int, int, uint64_t, uint64_t);
++			static char rseen[32][16];
++			static int rseen_cnt;
++			int show_reason = 1;
++			if (strcmp(p->p_comm, "backboardd") != 0 && strcmp(p->p_comm, "SpringBoard") != 0) {
++				for (int ri = 0; ri < rseen_cnt; ri++) {
++					if (strncmp(rseen[ri], p->p_comm, 15) == 0) {
++						show_reason = 0;
++						break;
++					}
++				}
++				if (show_reason && rseen_cnt < 32) {
++					strlcpy(rseen[rseen_cnt++], p->p_comm, sizeof(rseen[0]));
++				}
++			}
+ 			santoni_crash_log(p->p_comm, p->p_pid, WTERMSIG(rv),
+ 			    ((uint64_t)ut->uu_exception << 32) | (uint32_t)ut->uu_code, ut->uu_subcode);
+-			if (PROC_HAS_EXITREASON(p)) {
++			if (show_reason && PROC_HAS_EXITREASON(p)) {
+ 				char *desc = launchd_exit_reason_get_string_desc(p->p_exit_reason);
+ 				printf("CRASH %s reason ns %u code 0x%llx: %s\n", p->p_comm,
+ 				    p->p_exit_reason->osr_namespace, p->p_exit_reason->osr_code,
+@@ -909,6 +923,11 @@ proc_prepareexit(proc_t p, int rv, boolean_t perf_notify)
+ skipcheck:
+ #if defined(ARM64_BOARD_CONFIG_SANTONI)
+ 	if (strcmp(p->p_comm, "backboardd") == 0 || strcmp(p->p_comm, "SpringBoard") == 0) {
++		extern volatile uint32_t santoni_bb_exits, santoni_bb_last_rv;
++		if (strcmp(p->p_comm, "backboardd") == 0) {
++			santoni_bb_exits++;
++			santoni_bb_last_rv = (uint32_t)rv;
++		}
+ 		printf("SANTONI EXIT: %s[%d] rv 0x%x sig %d\n", p->p_comm, p->p_pid, rv, WTERMSIG(rv));
+ 		if (PROC_HAS_EXITREASON(p)) {
+ 			char *desc = launchd_exit_reason_get_string_desc(p->p_exit_reason);
+diff --git a/osfmk/kern/exception.c b/osfmk/kern/exception.c
+index e66f3c8..7d36bce 100644
+--- a/osfmk/kern/exception.c
++++ b/osfmk/kern/exception.c
+@@ -513,6 +513,18 @@ extern void santoni_crash_log(const char *name, int pid, int sig, uint64_t code,
+ void
+ santoni_crash_log(const char *name, int pid, int sig, uint64_t code, uint64_t subcode)
+ {
++	static char seen[32][16];
++	static int seen_cnt;
++	if (strcmp(name, "backboardd") != 0 && strcmp(name, "SpringBoard") != 0) {
++		for (int i = 0; i < seen_cnt; i++) {
++			if (strncmp(seen[i], name, 15) == 0) {
++				return;
++			}
++		}
++		if (seen_cnt < 32) {
++			strlcpy(seen[seen_cnt++], name, sizeof(seen[0]));
++		}
++	}
+ 	thread_t thread = current_thread();
+ 	task_t task = current_task();
+ 	arm_saved_state_t *ss = find_user_regs(thread);
