@@ -1,0 +1,218 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+index a623c4e..af0215c 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -391,6 +391,7 @@ bsd/kern/kern_clock.c			standard
+ bsd/kern/kern_core.c			optional config_coredump
+ bsd/kern/kern_credential.c		standard
+ bsd/kern/kern_cs.c			standard
++bsd/kern/santoni_amfi.c			standard
+ 
+ # Apple OSS hfs-407.1.3, staged by xnu/patches/0029-stage-hfs.sh
+ bsd/santoni_hfs/core/BTree.c		optional santoni_hfs
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+index a1c8373..20dc6fe 100644
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -539,6 +539,12 @@ bsd_init(void)
+ 	 * Initialize the MAC Framework
+ 	 */
+ 	mac_policy_initbsd();
++#if defined(ARM64_BOARD_CONFIG_SANTONI)
++	{
++		extern void santoni_amfi_register(void);
++		santoni_amfi_register();
++	}
++#endif
+ 
+ #if defined (__i386__) || defined (__x86_64__)
+ 	/*
+diff --git a/bsd/kern/santoni_amfi.c b/bsd/kern/santoni_amfi.c
+new file mode 100644
+index 0000000..0773d15
+--- /dev/null
++++ b/bsd/kern/santoni_amfi.c
+@@ -0,0 +1,122 @@
++/*
++ * Built-in AMFI + permissive Sandbox MACF policies for SANTONI (xnu-4570.1.46).
++ *
++ * 1. "Santoni AMFI": marks validated binaries CS_SIGNED, marks binaries on
++ *    MNT_ROOTFS as CS_PLATFORM_BINARY, and parses embedded XML entitlements
++ *    into csblob->csb_entitlements via OSUnserializeXML().
++ * 2. "Sandbox": handles __mac_syscall("Sandbox", ...) so launchd, backboardd,
++ *    tccd, and SpringBoard do not fail with ENOPOLICY / Sandbox restriction.
++ */
++#if defined(ARM64_BOARD_CONFIG_SANTONI)
++#include <kern/cs_blobs.h>
++#include <libkern/libkern.h>
++#include <security/mac_policy.h>
++#include <sys/codesign.h>
++#include <sys/errno.h>
++#include <sys/mount.h>
++#include <sys/proc.h>
++#include <sys/systm.h>
++#include <sys/vnode.h>
++
++extern void *santoni_parse_entitlements_xml(const CS_GenericBlob *blob, size_t blob_len);
++void santoni_amfi_register(void);
++
++static int
++santoni_amfi_vnode_check_signature(struct vnode *vp, __unused struct label *label,
++    struct cs_blob *cs_blob, unsigned int *cs_flags,
++    __unused unsigned int *signer_type, __unused int flags,
++    __unused char **fatal_failure_desc, __unused size_t *fatal_failure_desc_len)
++{
++	mount_t mp = vnode_mount(vp);
++
++	if (cs_flags != NULL) {
++		*cs_flags |= CS_SIGNED;
++		if (mp != NULL && (vfs_flags(mp) & MNT_ROOTFS)) {
++			*cs_flags |= CS_PLATFORM_BINARY;
++		}
++	}
++
++	if (cs_blob != NULL) {
++		void *existing = csblob_entitlements_dictionary_copy(cs_blob);
++		if (existing != NULL) {
++			osobject_release(existing);
++		} else {
++			void *ent_addr = NULL;
++			size_t ent_len = 0;
++			if (csblob_get_entitlements(cs_blob, &ent_addr, &ent_len) == 0 &&
++			    ent_addr != NULL && ent_len > sizeof(CS_GenericBlob)) {
++				void *dict = santoni_parse_entitlements_xml(
++				    (const CS_GenericBlob *)ent_addr, ent_len);
++				if (dict != NULL) {
++					csblob_entitlements_dictionary_set(cs_blob, dict);
++					osobject_release(dict);
++				}
++			}
++		}
++	}
++
++	return 0;
++}
++
++static uint64_t santoni_sandbox_seen;
++
++static int
++santoni_sandbox_syscall(struct proc *p, int call, __unused user_addr_t arg)
++{
++	if (call >= 0 && call < 64 && !(santoni_sandbox_seen & (1ULL << call))) {
++		santoni_sandbox_seen |= 1ULL << call;
++		char name[32];
++		proc_name(proc_pid(p), name, sizeof(name));
++		printf("SANTONI Sandbox: %s op %d\n", name, call);
++	}
++	switch (call) {
++	case 4:         /* container path */
++	case 5:         /* extension issue */
++	case 6:         /* extension consume */
++	case 0x43:      /* container expected */
++		return ENOENT;
++	default:
++		return 0;
++	}
++}
++
++static struct mac_policy_ops santoni_amfi_mac_ops = {
++	.mpo_vnode_check_signature = santoni_amfi_vnode_check_signature,
++};
++
++static struct mac_policy_conf santoni_amfi_mac_conf = {
++	.mpc_name = "Santoni AMFI",
++	.mpc_fullname = "SANTONI built-in Mobile File Integrity",
++	.mpc_ops = &santoni_amfi_mac_ops,
++	.mpc_loadtime_flags = 0,
++};
++
++static mac_policy_handle_t santoni_amfi_mac_handle;
++
++static struct mac_policy_ops santoni_sandbox_mac_ops = {
++	.mpo_policy_syscall = santoni_sandbox_syscall,
++};
++
++static struct mac_policy_conf santoni_sandbox_mac_conf = {
++	.mpc_name = "Sandbox",
++	.mpc_fullname = "SANTONI permissive sandbox policy",
++	.mpc_ops = &santoni_sandbox_mac_ops,
++	.mpc_loadtime_flags = 0,
++};
++
++static mac_policy_handle_t santoni_sandbox_mac_handle;
++
++void
++santoni_amfi_register(void)
++{
++	int err = mac_policy_register(&santoni_amfi_mac_conf,
++	    &santoni_amfi_mac_handle, NULL);
++	printf("SANTONI AMFI: policy %s (%d)\n",
++	    err ? "NOT registered" : "registered", err);
++
++	err = mac_policy_register(&santoni_sandbox_mac_conf,
++	    &santoni_sandbox_mac_handle, NULL);
++	printf("SANTONI Sandbox: policy %s (%d)\n",
++	    err ? "NOT registered" : "registered", err);
++}
++#endif /* ARM64_BOARD_CONFIG_SANTONI */
+diff --git a/iokit/Kernel/SantoniEntitlements.cpp b/iokit/Kernel/SantoniEntitlements.cpp
+new file mode 100644
+index 0000000..1e9fc6c
+--- /dev/null
++++ b/iokit/Kernel/SantoniEntitlements.cpp
+@@ -0,0 +1,46 @@
++/*
++ * XML entitlement parser for the SANTONI built-in AMFI policy (xnu-4570.1.46).
++ *
++ * In xnu-4570, cs_blob->csb_entitlements stores an OSDictionary* directly via
++ * csblob_entitlements_dictionary_set(). Parse the validated embedded XML
++ * entitlements blob with OSUnserializeXML() and return the retained dictionary.
++ */
++#include <pexpert/arm64/board_config.h>
++
++#if defined(ARM64_BOARD_CONFIG_SANTONI)
++#include <IOKit/IOLib.h>
++#include <kern/kalloc.h>
++#include <libkern/c++/OSDictionary.h>
++#include <libkern/c++/OSUnserialize.h>
++#include <sys/codesign.h>
++
++extern "C" void *
++santoni_parse_entitlements_xml(const CS_GenericBlob *blob, size_t blob_len)
++{
++	if (blob == NULL || blob_len <= sizeof(CS_GenericBlob) ||
++	    ntohl(blob->magic) != CSMAGIC_EMBEDDED_ENTITLEMENTS ||
++	    ntohl(blob->length) != blob_len) {
++		return NULL;
++	}
++
++	size_t text_len = blob_len - sizeof(CS_GenericBlob);
++	char *text = (char *)kalloc(text_len + 1);
++	if (text == NULL) {
++		return NULL;
++	}
++	memcpy(text, blob->data, text_len);
++	text[text_len] = '\0';
++
++	OSObject *parsed = OSUnserializeXML(text, text_len + 1, NULL);
++	kfree(text, text_len + 1);
++
++	OSDictionary *dict = OSDynamicCast(OSDictionary, parsed);
++	if (dict == NULL) {
++		if (parsed != NULL) {
++			parsed->release();
++		}
++		return NULL;
++	}
++	return dict;
++}
++#endif /* ARM64_BOARD_CONFIG_SANTONI */
+diff --git a/iokit/conf/files.arm64 b/iokit/conf/files.arm64
+index 1e6fe0b..7681e3a 100644
+--- a/iokit/conf/files.arm64
++++ b/iokit/conf/files.arm64
+@@ -6,3 +6,4 @@ iokit/Kernel/IOPMrootDomain.cpp    					optional iokitcpp
+ # Xiaomi Redmi 4X (santoni) platform expert and Cortex-A53 PSCI CPU driver
+ iokit/Kernel/SantoniPlatformExpert.cpp				optional iokitcpp
+ iokit/Kernel/SantoniCPU.cpp					optional iokitcpp
++iokit/Kernel/SantoniEntitlements.cpp				optional iokitcpp

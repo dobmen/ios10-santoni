@@ -1,0 +1,170 @@
+diff --git a/bsd/conf/Makefile.template b/bsd/conf/Makefile.template
+index afe23cf..4c459ad 100644
+--- a/bsd/conf/Makefile.template
++++ b/bsd/conf/Makefile.template
+@@ -43,6 +43,15 @@ CFLAGS+= -include meta_features.h -DDRIVER_PRIVATE \
+ 	-DBSD_KERNEL_PRIVATE -DLP64_DEBUG=0
+ SFLAGS+= -include meta_features.h
+ 
++ifeq ($(CURRENT_MACHINE_CONFIG),SANTONI)
++SANTONI_PTHREAD_ROOT = $(SRCROOT)/bsd/kern/santoni_libpthread
++SANTONI_PTHREAD_INC = -I$(SANTONI_PTHREAD_ROOT) -I$(SANTONI_PTHREAD_ROOT)/kern -I$(SANTONI_PTHREAD_ROOT)/private
++santoni_pthread_init.o_CFLAGS_ADD += $(SANTONI_PTHREAD_INC)
++santoni_pthread_policy.o_CFLAGS_ADD += $(SANTONI_PTHREAD_INC)
++santoni_pthread_support.o_CFLAGS_ADD += $(SANTONI_PTHREAD_INC)
++santoni_pthread_synch.o_CFLAGS_ADD += $(SANTONI_PTHREAD_INC)
++endif
++
+ #
+ # Directories for mig generated files
+ #
+diff --git a/bsd/conf/files b/bsd/conf/files
+index e54e49e..6af75c6 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -470,6 +470,10 @@ bsd/kern/qsort.c				standard
+ bsd/kern/kpi_socket.c			optional sockets
+ bsd/kern/kpi_socketfilter.c		optional sockets
+ bsd/kern/pthread_shims.c		standard
++bsd/kern/santoni_pthread_init.c		standard
++bsd/kern/santoni_pthread_policy.c	standard
++bsd/kern/santoni_pthread_support.c	standard
++bsd/kern/santoni_pthread_synch.c	standard
+ bsd/kern/proc_info.c			standard
+ bsd/kern/process_policy.c		standard
+ bsd/kern/kern_overrides.c 		standard
+diff --git a/bsd/kern/pthread_shims.c b/bsd/kern/pthread_shims.c
+index e3af45e..dabbb13 100644
+--- a/bsd/kern/pthread_shims.c
++++ b/bsd/kern/pthread_shims.c
+@@ -346,6 +346,10 @@ void
+ pthread_init(void)
+ {
+ #if defined(ARM64_BOARD_CONFIG_SANTONI)
++	if (!pthread_functions) {
++		extern void santoni_pthread_register(void);
++		santoni_pthread_register();
++	}
+ 	if (!pthread_functions) {
+ 		pthread_functions = &santoni_pthread_functions;
+ 		kprintf("SANTONI: registered built-in fallback pthread_functions\n");
+diff --git a/bsd/kern/santoni_pthread_compat.h b/bsd/kern/santoni_pthread_compat.h
+new file mode 100644
+index 0000000..91c1e3d
+--- /dev/null
++++ b/bsd/kern/santoni_pthread_compat.h
+@@ -0,0 +1,23 @@
++/*
++ * Compile Apple OSS libpthread-301.1.6 inside the SANTONI static kernel using
++ * its kext (KPI) view of BSD headers. All private kernel state is accessed via
++ * the pthread_callbacks_t callback table registered by pthread_kext_register().
++ */
++#ifndef SANTONI_PTHREAD_COMPAT_H
++#define SANTONI_PTHREAD_COMPAT_H
++
++#undef BSD_KERNEL_PRIVATE
++#undef XNU_KERNEL_PRIVATE
++#define __PTHREAD_EXPOSE_INTERNALS__ 1
++#define NEEDS_SCHED_CALL_T 1
++
++/* The 7-argument kext API forwards to the 8-argument kernel vm_fault. */
++#define vm_fault vm_fault_external
++
++/* Avoid symbol collisions with kernel-side shim symbols. */
++#define pthread_kern santoni_pthread_kern
++#define current_uthread santoni_pthread_current_uthread
++#define pthread_start santoni_pthread_start
++#define pthread_stop santoni_pthread_stop
++
++#endif /* SANTONI_PTHREAD_COMPAT_H */
+diff --git a/bsd/kern/santoni_pthread_init.c b/bsd/kern/santoni_pthread_init.c
+new file mode 100644
+index 0000000..c250465
+--- /dev/null
++++ b/bsd/kern/santoni_pthread_init.c
+@@ -0,0 +1,20 @@
++/* Built-in provider: Apple OSS libpthread-301.1.6, paired with xnu-4570.1.46. */
++#if defined(ARM64_BOARD_CONFIG_SANTONI)
++#include "santoni_pthread_compat.h"
++#include "santoni_libpthread/kern/kern_init.c"
++
++_Static_assert(sizeof(struct ksyn_waitq_element) == 56,
++    "update SANTONI ksyn_waitq_element opaque size in bsd/sys/pthread_internal.h");
++
++void santoni_pthread_register(void);
++
++void
++santoni_pthread_register(void)
++{
++	kern_return_t kr = santoni_pthread_start(NULL, NULL);
++	if (kr != KERN_SUCCESS || santoni_pthread_kern == NULL) {
++		panic("SANTONI: libpthread-301.1.6 registration failed: %d", kr);
++	}
++	printf("SANTONI pthread: libpthread-301.1.6 registered\n");
++}
++#endif /* ARM64_BOARD_CONFIG_SANTONI */
+diff --git a/bsd/kern/santoni_pthread_policy.c b/bsd/kern/santoni_pthread_policy.c
+new file mode 100644
+index 0000000..6aa9eda
+--- /dev/null
++++ b/bsd/kern/santoni_pthread_policy.c
+@@ -0,0 +1,5 @@
++/* Built-in provider: Apple OSS libpthread-301.1.6, paired with xnu-4570.1.46. */
++#if defined(ARM64_BOARD_CONFIG_SANTONI)
++#include "santoni_pthread_compat.h"
++#include "santoni_libpthread/kern/kern_policy.c"
++#endif /* ARM64_BOARD_CONFIG_SANTONI */
+diff --git a/bsd/kern/santoni_pthread_support.c b/bsd/kern/santoni_pthread_support.c
+new file mode 100644
+index 0000000..1c20070
+--- /dev/null
++++ b/bsd/kern/santoni_pthread_support.c
+@@ -0,0 +1,5 @@
++/* Built-in provider: Apple OSS libpthread-301.1.6, paired with xnu-4570.1.46. */
++#if defined(ARM64_BOARD_CONFIG_SANTONI)
++#include "santoni_pthread_compat.h"
++#include "santoni_libpthread/kern/kern_support.c"
++#endif /* ARM64_BOARD_CONFIG_SANTONI */
+diff --git a/bsd/kern/santoni_pthread_synch.c b/bsd/kern/santoni_pthread_synch.c
+new file mode 100644
+index 0000000..7c5b0fe
+--- /dev/null
++++ b/bsd/kern/santoni_pthread_synch.c
+@@ -0,0 +1,5 @@
++/* Built-in provider: Apple OSS libpthread-301.1.6, paired with xnu-4570.1.46. */
++#if defined(ARM64_BOARD_CONFIG_SANTONI)
++#include "santoni_pthread_compat.h"
++#include "santoni_libpthread/kern/kern_synch.c"
++#endif /* ARM64_BOARD_CONFIG_SANTONI */
+diff --git a/bsd/sys/pthread_internal.h b/bsd/sys/pthread_internal.h
+index 1dff996..2afc6d8 100644
+--- a/bsd/sys/pthread_internal.h
++++ b/bsd/sys/pthread_internal.h
+@@ -34,7 +34,12 @@
+ 
+ struct ksyn_waitq_element {
+ #if __LP64__
++#if defined(ARM64_BOARD_CONFIG_SANTONI)
++	/* libpthread-301.1.6 includes kwe_uth + kwe_tid (56 bytes on LP64). */
++	char opaque[56];
++#else
+ 	char opaque[48];
++#endif
+ #else
+ 	char opaque[32];
+ #endif
+diff --git a/osfmk/arm64/status.c b/osfmk/arm64/status.c
+index cf2d66c..816dbe5 100644
+--- a/osfmk/arm64/status.c
++++ b/osfmk/arm64/status.c
+@@ -1409,6 +1409,10 @@ thread_set_wq_state32(thread_t thread, thread_state_t tstate)
+ 	 */
+ 	thread_state32_to_saved_state(state, saved_state);
+ 	saved_state_32->cpsr = PSR64_USER32_DEFAULT;
++	if (state->pc & 1) {
++		saved_state_32->pc = state->pc & ~1U;
++		saved_state_32->cpsr |= PSR_TF;
++	}
+ 
+ 	if (curth != thread) {
+ 		thread_unlock(thread);

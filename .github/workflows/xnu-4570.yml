@@ -42,6 +42,12 @@ jobs:
       - name: Verify patches apply cleanly to upstream xnu-4570.1.46
         run: |
           git clone --depth 1 --branch xnu-4570.1.46 https://github.com/apple-oss-distributions/xnu.git xnu-src
+          for s in xnu/patches/*.sh; do
+            if [ -f "$s" ]; then
+              echo "Staging $s"
+              (cd xnu-src && MACHINE_CONFIG=SANTONI bash "$OLDPWD/$s")
+            fi
+          done
           for p in xnu/patches/*.patch; do
             echo "Checking $p"
             git -C xnu-src apply --check "$PWD/$p"
@@ -80,6 +86,12 @@ jobs:
       - name: Clone xnu-4570.1.46 and apply Santoni + AArch32 patches
         run: |
           git clone --depth 1 --branch xnu-4570.1.46 https://github.com/apple-oss-distributions/xnu.git xnu-src
+          for s in xnu/patches/*.sh; do
+            if [ -f "$s" ]; then
+              echo "Staging $s"
+              (cd xnu-src && MACHINE_CONFIG=SANTONI bash "$OLDPWD/$s")
+            fi
+          done
           for p in xnu/patches/*.patch; do
             echo "Applying $p"
             git -C xnu-src apply "$PWD/$p"
