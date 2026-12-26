@@ -1,0 +1,168 @@
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 9412a44..2a0d7da 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -786,6 +786,12 @@ set_proc_name(struct image_params *imgp, proc_t p)
+ 	bcopy((caddr_t)imgp->ip_ndp->ni_cnd.cn_nameptr, (caddr_t)p->p_comm,
+ 		(unsigned)imgp->ip_ndp->ni_cnd.cn_namelen);
+ 	p->p_comm[imgp->ip_ndp->ni_cnd.cn_namelen] = '\0';
++#if defined(ARM64_BOARD_CONFIG_SANTONI)
++	if (strcmp(p->p_comm, "backboardd") == 0 || strcmp(p->p_comm, "SpringBoard") == 0 ||
++	    strcmp(p->p_comm, "assertiond") == 0) {
++		printf("SANTONI EXEC: %s[%d]\n", p->p_comm, p->p_pid);
++	}
++#endif
+ }
+ 
+ static uint64_t get_va_fsid(struct vnode_attr *vap)
+diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
+index b8f5def..53d64cc 100644
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -885,6 +885,19 @@ proc_prepareexit(proc_t p, int rv, boolean_t perf_notify)
+ 			((int)ut->uu_code & 0xfffff);
+ 		subcode = ut->uu_subcode;
+ 
++#if defined(ARM64_BOARD_CONFIG_SANTONI)
++		if (p == current_proc()) {
++			extern void santoni_crash_log(const char *, int, int, uint64_t, uint64_t);
++			santoni_crash_log(p->p_comm, p->p_pid, WTERMSIG(rv),
++			    ((uint64_t)ut->uu_exception << 32) | (uint32_t)ut->uu_code, ut->uu_subcode);
++			if (PROC_HAS_EXITREASON(p)) {
++				char *desc = launchd_exit_reason_get_string_desc(p->p_exit_reason);
++				printf("CRASH %s reason ns %u code 0x%llx: %s\n", p->p_comm,
++				    p->p_exit_reason->osr_namespace, p->p_exit_reason->osr_code,
++				    desc != NULL ? desc : "(none)");
++			}
++		}
++#endif
+ 		kr = task_exception_notify(EXC_CRASH, code, subcode);
+ 
+ 		/* Nobody handled EXC_CRASH?? remember to make corpse */
+@@ -894,6 +907,17 @@ proc_prepareexit(proc_t p, int rv, boolean_t perf_notify)
+ 	}
+ 
+ skipcheck:
++#if defined(ARM64_BOARD_CONFIG_SANTONI)
++	if (strcmp(p->p_comm, "backboardd") == 0 || strcmp(p->p_comm, "SpringBoard") == 0) {
++		printf("SANTONI EXIT: %s[%d] rv 0x%x sig %d\n", p->p_comm, p->p_pid, rv, WTERMSIG(rv));
++		if (PROC_HAS_EXITREASON(p)) {
++			char *desc = launchd_exit_reason_get_string_desc(p->p_exit_reason);
++			printf("SANTONI EXIT: %s reason ns %u code 0x%llx: %s\n", p->p_comm,
++			    p->p_exit_reason->osr_namespace, p->p_exit_reason->osr_code,
++			    desc != NULL ? desc : "(none)");
++		}
++	}
++#endif
+ 	/* Notify the perf server? */
+ 	if (perf_notify) {
+ 		(void)sys_perf_notify(self, p->p_pid);
+diff --git a/iokit/Kernel/SantoniFramebuffer.cpp b/iokit/Kernel/SantoniFramebuffer.cpp
+index 169c36d..48d1632 100644
+--- a/iokit/Kernel/SantoniFramebuffer.cpp
++++ b/iokit/Kernel/SantoniFramebuffer.cpp
+@@ -261,6 +261,13 @@ IOReturn
+ AppleCLCD::newUserClient(task_t owningTask, void *securityID,
+     UInt32 type, IOUserClient **handler)
+ {
++	static uint32_t open_logged;
++	if (open_logged < 16) {
++		open_logged++;
++		char name[32];
++		proc_selfname(name, sizeof(name));
++		IOLog("SANTONI FB: open %s type %u\n", name, (unsigned)type);
++	}
+ 	if (type == 3) {
+ 		return santoni_surface_new_send_right(this, fSurface, owningTask, securityID, handler);
+ 	}
+diff --git a/iokit/Kernel/SantoniKeyStore.cpp b/iokit/Kernel/SantoniKeyStore.cpp
+index 62f2eba..3044695 100644
+--- a/iokit/Kernel/SantoniKeyStore.cpp
++++ b/iokit/Kernel/SantoniKeyStore.cpp
+@@ -31,6 +31,7 @@ enum {
+ 	kAKSAssertDrop        = 27,
+ 	kAKSUnloadSessionBags = 55,
+ 	kAKSNotifyStateSet    = 102,
++	kAKSNotifyStateIsSet  = 103,
+ };
+ 
+ #define SANTONI_AKS_SYSTEM_HANDLE 0
+@@ -183,6 +184,14 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
+ 		args->scalarOutput[0] = SANTONI_AKS_LOCK_STATE;
+ 		args->scalarOutputCount = 1;
+ 		break;
++	case kAKSNotifyStateIsSet:
++		if (out_scalars < 1) {
++			ret = kIOReturnBadArgument;
++			break;
++		}
++		args->scalarOutput[0] = 0;
++		args->scalarOutputCount = 1;
++		break;
+ 	case kAKSGetDeviceState:
+ 		args->scalarOutputCount = 0;
+ 		ret = santoni_aks_device_state(args);
+diff --git a/osfmk/kern/exception.c b/osfmk/kern/exception.c
+index 4042b91..7f504ec 100644
+--- a/osfmk/kern/exception.c
++++ b/osfmk/kern/exception.c
+@@ -504,6 +504,59 @@ exception_triage(
+ 	return exception_triage_thread(exception, code, codeCnt, thread);
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_SANTONI)
++#include <vm/vm_shared_region.h>
++#include <arm/thread.h>
++
++extern int copyin(const user_addr_t uaddr, void *kaddr, size_t len);
++extern void santoni_crash_log(const char *name, int pid, int sig, uint64_t code, uint64_t subcode);
++
++void
++santoni_crash_log(const char *name, int pid, int sig, uint64_t code, uint64_t subcode)
++{
++	thread_t thread = current_thread();
++	task_t task = current_task();
++	arm_saved_state_t *ss = find_user_regs(thread);
++	uint64_t slide = 0;
++
++	vm_shared_region_t sr = vm_shared_region_get(task);
++	if (sr != NULL) {
++		slide = vm_shared_region_get_slide(sr);
++		vm_shared_region_deallocate(sr);
++	}
++	printf("CRASH %s[%d] sig %d code 0x%llx sub 0x%llx slide 0x%llx\n",
++	    name, pid, sig, code, subcode, slide);
++	if (ss == NULL) {
++		return;
++	}
++	if (!is_saved_state64(ss)) {
++		printf("CRASH %s (32-bit) pc 0x%x lr 0x%x sp 0x%x\n", name,
++		    (uint32_t)get_saved_state_pc(ss), (uint32_t)get_saved_state_lr(ss),
++		    (uint32_t)get_saved_state_sp(ss));
++		return;
++	}
++	uint64_t fp = get_saved_state_fp(ss);
++	printf("CRASH %s pc 0x%llx lr 0x%llx sp 0x%llx fp 0x%llx far 0x%llx\n", name,
++	    get_saved_state_pc(ss), get_saved_state_lr(ss), get_saved_state_sp(ss), fp,
++	    (uint64_t)saved_state64(ss)->far);
++
++	char line[200];
++	int n = snprintf(line, sizeof(line), "CRASH %s bt", name);
++	for (int i = 0; i < 10 && fp != 0 && (fp & 7) == 0 && n < (int)sizeof(line) - 20; i++) {
++		uint64_t frame[2];
++		if (copyin((user_addr_t)fp, frame, sizeof(frame)) != 0) {
++			break;
++		}
++		n += snprintf(line + n, sizeof(line) - n, " 0x%llx", frame[1]);
++		if (frame[0] <= fp) {
++			break;
++		}
++		fp = frame[0];
++	}
++	printf("%s\n", line);
++}
++#endif /* ARM64_BOARD_CONFIG_SANTONI */
++
+ kern_return_t
+ bsd_exception(
+ 	exception_type_t	exception,
