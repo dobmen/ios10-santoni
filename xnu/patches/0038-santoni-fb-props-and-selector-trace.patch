@@ -1,0 +1,109 @@
+diff --git a/bsd/dev/mem.c b/bsd/dev/mem.c
+index 9954fc1..9cf0ff7 100644
+--- a/bsd/dev/mem.c
++++ b/bsd/dev/mem.c
+@@ -257,9 +257,13 @@ mmrw(dev_t dev, struct uio *uio, enum uio_rw rw)
+ 					printf("|%s| %s%s", name, buf,
+ 					    (c > 0 && buf[c - 1] == '\n') ? "" : "\n");
+ 					if (strcmp(name, "backboardd") == 0) {
+-						char rec[220];
+-						snprintf(rec, sizeof(rec), "|bb| %s", buf);
+-						santoni_bb_append_event(rec);
++						static int bb_null_lines;
++						if (c > 2 && bb_null_lines < 4) {
++							bb_null_lines++;
++							char rec[100];
++							snprintf(rec, sizeof(rec), "|bb| %.90s", buf);
++							santoni_bb_append_event(rec);
++						}
+ 					}
+ 					continue;
+ 				}
+diff --git a/bsd/dev/santoni_sample.c b/bsd/dev/santoni_sample.c
+index a0ae237..3bdf986 100644
+--- a/bsd/dev/santoni_sample.c
++++ b/bsd/dev/santoni_sample.c
+@@ -32,9 +32,9 @@ volatile uint32_t santoni_bb_exits = 0;
+ volatile uint32_t santoni_bb_last_rv = 0;
+ static char santoni_sample_names[128];
+ 
+-static char santoni_bb_events[900];
++static char santoni_bb_events[950];
+ static int santoni_bb_events_len;
+-static char santoni_bb_crash[720];
++static char santoni_bb_crash[420];
+ static int santoni_bb_crash_len;
+ 
+ static void
+diff --git a/iokit/Kernel/SantoniFramebuffer.cpp b/iokit/Kernel/SantoniFramebuffer.cpp
+index 48d1632..5479300 100644
+--- a/iokit/Kernel/SantoniFramebuffer.cpp
++++ b/iokit/Kernel/SantoniFramebuffer.cpp
+@@ -50,6 +50,7 @@
+ #include <sys/proc.h>
+ 
+ extern "C" int santoni_console_muted; /* pexpert/arm/pe_serial.c */
++extern "C" void santoni_bb_append_event(const char *line);
+ 
+ enum {
+ 	kSantoniFBGetLayerDefaultSurface = 3,
+@@ -248,7 +249,12 @@ AppleCLCD::start(IOService *provider)
+ 	}
+ 	OSSafeReleaseNULL(bl);
+ 
++	setProperty(kIOUserClientClassKey, "IOMobileFramebufferUserClient");
+ 	setProperty("external", false);
++	setProperty("DisplayIntegrated", kOSBooleanTrue);
++	setProperty("SurfaceWidth", (unsigned long long)(62u << 16), 32);
++	setProperty("SurfaceHeight", (unsigned long long)(110u << 16), 32);
++	setProperty("IOMFBUUID", "00000000-0000-0000-0000-000000000001");
+ 	setProperty("DisplayPipePlaneBaseAlignment", 64ULL, 32);
+ 	setProperty("IOMFBBrightnessLevel", (unsigned long long)(200u << 16), 32);
+ 	registerService();
+@@ -589,6 +595,9 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+ 		break;
+ 	}
+ 	case kSantoniFBGetID:
++		out[0] = 1;
++		outCount = 1;
++		break;
+ 	case kSantoniFBGetDriverInstance:
+ 		out[0] = 0;
+ 		outCount = 1;
+@@ -642,15 +651,29 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+ 	if (!wroteStruct && args->structureOutputDescriptor == NULL && args->structureOutput != NULL) {
+ 		bzero(args->structureOutput, args->structureOutputSize);
+ 	}
+-	if (selector >= 64 || !(santoni_fb_logged & (1ULL << selector))) {
+-		if (selector < 64) {
+-			santoni_fb_logged |= 1ULL << selector;
+-		}
++	{
+ 		char name[32];
+ 		proc_selfname(name, sizeof(name));
+-		IOLog("SANTONI FB: %s sel %u in %u/%u out %u/%u -> 0x%x\n", name, selector,
+-		    args->scalarInputCount, args->structureInputSize,
+-		    args->scalarOutputCount, args->structureOutputSize, ret);
++		if (strcmp(name, "backboardd") == 0) {
++			static uint32_t bb_fb_calls;
++			if (bb_fb_calls < 20) {
++				bb_fb_calls++;
++				char ev[96];
++				snprintf(ev, sizeof(ev), "FB s=%u i=%u/%u o=%u/%u ->%x v=%llx",
++				    selector, args->scalarInputCount, args->structureInputSize,
++				    args->scalarOutputCount, args->structureOutputSize,
++				    (unsigned)ret, outCount > 0 ? out[0] : 0ULL);
++				santoni_bb_append_event(ev);
++			}
++		}
++		if (selector >= 64 || !(santoni_fb_logged & (1ULL << selector))) {
++			if (selector < 64) {
++				santoni_fb_logged |= 1ULL << selector;
++			}
++			IOLog("SANTONI FB: %s sel %u in %u/%u out %u/%u -> 0x%x\n", name, selector,
++			    args->scalarInputCount, args->structureInputSize,
++			    args->scalarOutputCount, args->structureOutputSize, ret);
++		}
+ 	}
+ 	return ret;
+ }
