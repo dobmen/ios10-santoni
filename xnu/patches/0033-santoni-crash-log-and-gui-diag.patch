@@ -103,10 +103,10 @@ index 62f2eba..3044695 100644
  		args->scalarOutputCount = 0;
  		ret = santoni_aks_device_state(args);
 diff --git a/osfmk/kern/exception.c b/osfmk/kern/exception.c
-index 4042b91..7f504ec 100644
+index 4042b91..6011778 100644
 --- a/osfmk/kern/exception.c
 +++ b/osfmk/kern/exception.c
-@@ -504,6 +504,59 @@ exception_triage(
+@@ -504,6 +504,58 @@ exception_triage(
  	return exception_triage_thread(exception, code, codeCnt, thread);
  }
  
@@ -114,7 +114,6 @@ index 4042b91..7f504ec 100644
 +#include <vm/vm_shared_region.h>
 +#include <arm/thread.h>
 +
-+extern int copyin(const user_addr_t uaddr, void *kaddr, size_t len);
 +extern void santoni_crash_log(const char *name, int pid, int sig, uint64_t code, uint64_t subcode);
 +
 +void
