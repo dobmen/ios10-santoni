@@ -1,0 +1,159 @@
+diff --git a/bsd/dev/santoni_sample.c b/bsd/dev/santoni_sample.c
+index 4de2dd5..a0ae237 100644
+--- a/bsd/dev/santoni_sample.c
++++ b/bsd/dev/santoni_sample.c
+@@ -2,9 +2,9 @@
+  * SANTONI process sampler & persistent backboardd diagnostic buffer:
+  * - Records backboardd /dev/null stderr writes, IOKit matches/opens, and
+  *   full crash trace into dedicated static buffers.
+- * - Periodically prints where backboardd / SpringBoard threads are sitting.
+- * - If backboardd exits/crashes, prints the full pinned BB EVENTS + BB CRASH
+- *   summary and stops sampling so it never scrolls off the framebuffer console.
++ * - If backboardd exits/crashes before GUI swaps, mutes console noise,
++ *   clears the framebuffer console, and pins the complete BB trace at row 0
++ *   so background daemon logs can never overwrite it.
+  */
+ #include <pexpert/arm64/board_config.h>
+ 
+@@ -20,6 +20,8 @@
+ extern task_t proc_task(proc_t);
+ extern int hz;
+ extern int santoni_console_muted;
++extern void santoni_early_clear_screen(void);
++extern void santoni_early_puts(const char *s);
+ extern void santoni_sample_task(const char *name, int pid, task_t task);
+ extern void santoni_sample_start(void);
+ extern void santoni_bb_append_event(const char *line);
+@@ -30,9 +32,9 @@ volatile uint32_t santoni_bb_exits = 0;
+ volatile uint32_t santoni_bb_last_rv = 0;
+ static char santoni_sample_names[128];
+ 
+-static char santoni_bb_events[1400];
++static char santoni_bb_events[900];
+ static int santoni_bb_events_len;
+-static char santoni_bb_crash[1024];
++static char santoni_bb_crash[720];
+ static int santoni_bb_crash_len;
+ 
+ static void
+@@ -131,30 +133,48 @@ santoni_sample_thread(__unused void *arg, __unused wait_result_t wr)
+ 	if (santoni_sample_names[0] == '-') {
+ 		return;
+ 	}
+-	(void)tsleep(&chan, PZERO, "santonismp", 20 * hz);
+-	for (int i = 0; i < 6; i++) {
++	/* Poll every 2s so if backboardd exits we immediately freeze its full trace on a clean screen. */
++	for (int tick = 0; tick < 60; tick++) {
++		(void)tsleep(&chan, PZERO, "santonismp", 2 * hz);
+ 		if (santoni_console_muted) {
+-			break;
++			return;
+ 		}
+-		struct sample_ctx ctx;
+-		bzero(&ctx, sizeof(ctx));
+-		printf("SMP --- sample %d (bb exec=%u exit=%u rv=0x%x) ---\n",
+-		    i, santoni_bb_execs, santoni_bb_exits, santoni_bb_last_rv);
+ 		if (santoni_bb_exits > 0) {
++			/* Brief grace period for exit1_internal to finish recording EXIT/REASON. */
++			(void)tsleep(&chan, PZERO, "santonismp", 2 * hz);
++			if (santoni_console_muted) {
++				return;
++			}
++			santoni_console_muted = 1;
++			santoni_early_clear_screen();
++			char hdr[96];
++			snprintf(hdr, sizeof(hdr), "=== BB TRACE (exec=%u exit=%u rv=0x%x) ===\n",
++			    santoni_bb_execs, santoni_bb_exits, santoni_bb_last_rv);
++			santoni_early_puts(hdr);
+ 			if (santoni_bb_events_len > 0) {
+-				printf("=== BB EVENTS ===\n%s", santoni_bb_events);
++				santoni_early_puts(santoni_bb_events);
++			} else {
++				santoni_early_puts("(no BB events)\n");
+ 			}
++			santoni_early_puts("--- CRASH ---\n");
+ 			if (santoni_bb_crash_len > 0) {
+-				printf("=== BB CRASH ===\n%s", santoni_bb_crash);
++				santoni_early_puts(santoni_bb_crash);
++			} else {
++				santoni_early_puts("(no BB crash record)\n");
+ 			}
+-			printf("=== END BB ===\n");
+-			break;
++			santoni_early_puts("=== END BB TRACE (FROZEN) ===\n");
++			return;
+ 		}
+-		proc_iterate(PROC_ALLPROCLIST, santoni_sample_proc, &ctx, NULL, NULL);
+-		if (i == 0 || ctx.matched == 0) {
+-			printf("SMP procs(%d):%s\n", ctx.total, ctx.list);
++		if (tick > 0 && (tick % 12) == 0) {
++			struct sample_ctx ctx;
++			bzero(&ctx, sizeof(ctx));
++			printf("SMP --- sample %d (bb exec=%u exit=%u rv=0x%x) ---\n",
++			    tick / 12, santoni_bb_execs, santoni_bb_exits, santoni_bb_last_rv);
++			proc_iterate(PROC_ALLPROCLIST, santoni_sample_proc, &ctx, NULL, NULL);
++			if (ctx.matched == 0) {
++				printf("SMP procs(%d):%s\n", ctx.total, ctx.list);
++			}
+ 		}
+-		(void)tsleep(&chan, PZERO, "santonismp", 20 * hz);
+ 	}
+ }
+ 
+diff --git a/osfmk/arm64/santoni_early.c b/osfmk/arm64/santoni_early.c
+index 475c7d5..44c6078 100644
+--- a/osfmk/arm64/santoni_early.c
++++ b/osfmk/arm64/santoni_early.c
+@@ -114,6 +114,31 @@ santoni_early_string(const char *s)
+ 	}
+ }
+ 
++void
++santoni_early_puts(const char *s)
++{
++	if (s == NULL || early_disabled) {
++		return;
++	}
++	santoni_early_string(s);
++	__asm__ volatile("dsb sy" ::: "memory");
++}
++
++void
++santoni_early_clear_screen(void)
++{
++	if (early_disabled) {
++		return;
++	}
++	for (unsigned int r = 0; r < EARLY_ROWS; r++) {
++		santoni_early_clear_row(r);
++	}
++	early_row = 0;
++	early_col = 0;
++	early_started = 1;
++	__asm__ volatile("dsb sy" ::: "memory");
++}
++
+ void
+ santoni_early_mark(unsigned int stage, const char *label)
+ {
+diff --git a/osfmk/arm64/santoni_early.h b/osfmk/arm64/santoni_early.h
+index 2036574..7a0b804 100644
+--- a/osfmk/arm64/santoni_early.h
++++ b/osfmk/arm64/santoni_early.h
+@@ -13,12 +13,16 @@
+ #if defined(ARM64_BOARD_CONFIG_SANTONI)
+ void santoni_early_mark(unsigned int stage, const char *label);
+ void santoni_early_putc(char c);
++void santoni_early_puts(const char *s);
++void santoni_early_clear_screen(void);
+ void santoni_early_panic(const char *fmt, va_list *args);
+ void santoni_early_relocate(uint64_t base);
+ void santoni_early_disable(void);
+ #else
+ static inline void santoni_early_mark(unsigned int stage __unused, const char *label __unused) {}
+ static inline void santoni_early_putc(char c __unused) {}
++static inline void santoni_early_puts(const char *s __unused) {}
++static inline void santoni_early_clear_screen(void) {}
+ static inline void santoni_early_panic(const char *fmt __unused, va_list *args __unused) {}
+ static inline void santoni_early_relocate(uint64_t base __unused) {}
+ static inline void santoni_early_disable(void) {}
