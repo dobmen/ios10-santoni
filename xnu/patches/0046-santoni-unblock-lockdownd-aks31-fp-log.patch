@@ -1,0 +1,195 @@
+diff --git a/bsd/dev/santoni_sample.c b/bsd/dev/santoni_sample.c
+index 5402160..f789dbd 100644
+--- a/bsd/dev/santoni_sample.c
++++ b/bsd/dev/santoni_sample.c
+@@ -27,12 +27,15 @@ extern void santoni_sample_task(const char *name, int pid, task_t task);
+ extern void santoni_sample_start(void);
+ extern void santoni_bb_append_event(const char *line);
+ extern void santoni_bb_append_crash(const char *line);
++extern void santoni_fp_append_event(const char *line);
++extern bool sweet_hid_buttons_ready(void);
+ 
+ volatile uint32_t santoni_bb_execs = 0;
+ volatile uint32_t santoni_bb_exits = 0;
+ volatile uint32_t santoni_bb_last_rv = 0;
+ volatile uint32_t santoni_fp_execs = 0;
+ volatile uint32_t santoni_fp_exits = 0;
++volatile uint32_t santoni_fp_alive = 0;
+ volatile uint32_t santoni_fp_last_rv = 0;
+ volatile uint32_t santoni_fp_errs = 0;
+ volatile int      santoni_fp_last_err = 0;
+@@ -44,6 +47,8 @@ static char santoni_bb_events[950];
+ static int santoni_bb_events_len;
+ static char santoni_bb_crash[420];
+ static int santoni_bb_crash_len;
++static char santoni_fp_events[512];
++static int santoni_fp_events_len;
+ 
+ static void
+ santoni_buf_append(char *dst, int *lenp, int cap, const char *line)
+@@ -85,6 +90,13 @@ santoni_bb_append_crash(const char *line)
+ 	    (int)sizeof(santoni_bb_crash), line);
+ }
+ 
++void
++santoni_fp_append_event(const char *line)
++{
++	santoni_buf_append(santoni_fp_events, &santoni_fp_events_len,
++	    (int)sizeof(santoni_fp_events), line);
++}
++
+ static bool
+ santoni_sample_wanted(const char *name)
+ {
+@@ -176,12 +188,14 @@ santoni_sample_thread(__unused void *arg, __unused wait_result_t wr)
+ 		if (tick > 0 && (tick % 12) == 0) {
+ 			struct sample_ctx ctx;
+ 			bzero(&ctx, sizeof(ctx));
+-			printf("SMP --- sample %d (bb=%u/%u/0x%x sw=%u fp=%u/%u/0x%x/e%u:%d/r%u:0x%llx) ---\n",
++			printf("SMP --- sample %d (bb=%u/%u/0x%x sw=%u hid=%d fp=%u/%u/0x%x/e%u:%d) ---\n",
+ 			    tick / 12, santoni_bb_execs, santoni_bb_exits, santoni_bb_last_rv,
+-			    santoni_fb_swaps,
++			    santoni_fb_swaps, sweet_hid_buttons_ready() ? 1 : 0,
+ 			    santoni_fp_execs, santoni_fp_exits, santoni_fp_last_rv,
+-			    santoni_fp_errs, santoni_fp_last_err,
+-			    santoni_fp_last_ns, (unsigned long long)santoni_fp_last_code);
++			    santoni_fp_errs, santoni_fp_last_err);
++			if (santoni_fp_events_len > 0 && (tick / 12) <= 2) {
++				printf("SMP fp_iok: %s", santoni_fp_events);
++			}
+ 			proc_iterate(PROC_ALLPROCLIST, santoni_sample_proc, &ctx, NULL, NULL);
+ 			if (ctx.matched == 0) {
+ 				printf("SMP procs(%d):%s\n", ctx.total, ctx.list);
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 7b94871..ba1f714 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -791,11 +791,12 @@ set_proc_name(struct image_params *imgp, proc_t p)
+ 	    strcmp(p->p_comm, "assertiond") == 0 || strcmp(p->p_comm, "fairplayd.H2") == 0 ||
+ 	    strcmp(p->p_comm, "lockdownd") == 0) {
+ 		extern volatile uint32_t santoni_bb_execs;
+-		extern volatile uint32_t santoni_fp_execs;
++		extern volatile uint32_t santoni_fp_execs, santoni_fp_alive;
+ 		if (strcmp(p->p_comm, "backboardd") == 0) {
+ 			santoni_bb_execs++;
+ 		} else if (strncmp(p->p_comm, "fairplay", 8) == 0) {
+ 			santoni_fp_execs++;
++			santoni_fp_alive++;
+ 		}
+ 		printf("SANTONI EXEC: %s[%d]\n", p->p_comm, p->p_pid);
+ 	}
+diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
+index 06dbf3c..9d1e8f4 100644
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -925,7 +925,7 @@ skipcheck:
+ 	if (strcmp(p->p_comm, "backboardd") == 0 || strcmp(p->p_comm, "SpringBoard") == 0 ||
+ 	    strcmp(p->p_comm, "fairplayd.H2") == 0 || strcmp(p->p_comm, "lockdownd") == 0) {
+ 		extern volatile uint32_t santoni_bb_exits, santoni_bb_last_rv;
+-		extern volatile uint32_t santoni_fp_exits, santoni_fp_last_rv, santoni_fp_last_ns;
++		extern volatile uint32_t santoni_fp_exits, santoni_fp_alive, santoni_fp_last_rv, santoni_fp_last_ns;
+ 		extern volatile uint64_t santoni_fp_last_code;
+ 		extern void santoni_bb_append_crash(const char *line);
+ 		bool is_bb = (strcmp(p->p_comm, "backboardd") == 0);
+@@ -935,6 +935,9 @@ skipcheck:
+ 			santoni_bb_last_rv = (uint32_t)rv;
+ 		} else if (is_fp) {
+ 			santoni_fp_exits++;
++			if (santoni_fp_alive > 0) {
++				santoni_fp_alive--;
++			}
+ 			santoni_fp_last_rv = (uint32_t)rv;
+ 			if (PROC_HAS_EXITREASON(p)) {
+ 				santoni_fp_last_ns = p->p_exit_reason->osr_namespace;
+diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
+index a2ad0a1..88ae2d4 100644
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -33,6 +33,7 @@
+ #include <IOKit/IOUserClient.h>
+ #if defined(ARM64_BOARD_CONFIG_SANTONI)
+ extern "C" void santoni_bb_append_event(const char *line);
++extern "C" void santoni_fp_append_event(const char *line);
+ #endif
+ #include <IOKit/IOService.h>
+ #include <IOKit/IORegistryEntry.h>
+@@ -2190,6 +2191,11 @@ static kern_return_t internal_io_service_get_matching_services(
+                     snprintf(ev, sizeof(ev), "IOK m %s/%s -> %u",
+                         pc ? pc->getCStringNoCopy() : "-", nm ? nm->getCStringNoCopy() : "-", cnt);
+                     santoni_bb_append_event(ev);
++                } else if (strncmp(pname, "fairplay", 8) == 0) {
++                    char ev[120];
++                    snprintf(ev, sizeof(ev), "m %s/%s->%u",
++                        pc ? pc->getCStringNoCopy() : "-", nm ? nm->getCStringNoCopy() : "-", cnt);
++                    santoni_fp_append_event(ev);
+                 }
+             }
+         }
+diff --git a/iokit/Kernel/SantoniKeyStore.cpp b/iokit/Kernel/SantoniKeyStore.cpp
+index 6c72c52..9bf8d63 100644
+--- a/iokit/Kernel/SantoniKeyStore.cpp
++++ b/iokit/Kernel/SantoniKeyStore.cpp
+@@ -29,6 +29,7 @@ enum {
+ 	kAKSGetDeviceState    = 17,
+ 	kAKSAssertHold        = 26,
+ 	kAKSAssertDrop        = 27,
++	kAKSGetExtDeviceState10 = 31,
+ 	kAKSGetConfig         = 34,
+ 	kAKSGetExtDeviceState = 35,
+ 	kAKSUnloadSessionBags = 55,
+@@ -198,6 +199,7 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
+ 		args->scalarOutputCount = 1;
+ 		break;
+ 	case kAKSGetDeviceState:
++	case kAKSGetExtDeviceState10:
+ 	case kAKSGetExtDeviceState:
+ 		args->scalarOutputCount = 0;
+ 		ret = santoni_aks_device_state(args);
+diff --git a/osfmk/ipc/mach_msg.c b/osfmk/ipc/mach_msg.c
+index 128cd96..bd4288b 100644
+--- a/osfmk/ipc/mach_msg.c
++++ b/osfmk/ipc/mach_msg.c
+@@ -106,6 +106,9 @@
+ #include <ipc/ipc_entry.h>
+ #include <ipc/ipc_importance.h>
+ #include <ipc/ipc_voucher.h>
++#if defined(__arm64__)
++#include <pexpert/arm64/board_config.h>
++#endif
+ 
+ #include <machine/machine_routines.h>
+ #include <security/mac_mach_internal.h>
+@@ -553,6 +556,33 @@ mach_msg_overwrite_trap(
+ 			return mr;
+ 		}
+ 
++#if defined(ARM64_BOARD_CONFIG_SANTONI)
++		/*
++		 * FairPlay1200 MIG (0x4b0..0x4bf, com.apple.fairplayd.versioned):
++		 * Without Apple SEP/FairPlay hardware, fairplayd.H2 exits early
++		 * while launchd keeps the MachServices port alive, deadlocking
++		 * lockdownd (and SpringBoard) in mach_msg(SEND|RCV, timeout=0).
++		 * Fail fast once fairplayd.H2 has exited, and cap the first call
++		 * at 3000 ms so fairplayd.H2 still runs and logs while lockdownd
++		 * recovers cleanly if it dies.
++		 */
++		if ((option & (MACH_SEND_MSG | MACH_RCV_MSG)) == (MACH_SEND_MSG | MACH_RCV_MSG) &&
++		    kmsg->ikm_header != NULL &&
++		    kmsg->ikm_header->msgh_id >= 0x4b0 && kmsg->ikm_header->msgh_id <= 0x4bf) {
++			extern volatile uint32_t santoni_fp_exits;
++			extern volatile uint32_t santoni_fp_alive;
++			if (santoni_fp_exits > 0 && santoni_fp_alive == 0) {
++				ipc_kmsg_free(kmsg);
++				KDBG(MACHDBG_CODE(DBG_MACH_IPC,MACH_IPC_KMSG_INFO) | DBG_FUNC_END, MACH_SEND_INVALID_DEST);
++				return MACH_SEND_INVALID_DEST;
++			}
++			if ((option & MACH_RCV_TIMEOUT) == 0) {
++				option |= MACH_RCV_TIMEOUT;
++				msg_timeout = 3000;
++			}
++		}
++#endif
++
+ 		KERNEL_DEBUG_CONSTANT(MACHDBG_CODE(DBG_MACH_IPC,MACH_IPC_KMSG_LINK) | DBG_FUNC_NONE,
+ 				      (uintptr_t)msg_addr,
+ 				      VM_KERNEL_ADDRPERM((uintptr_t)kmsg),

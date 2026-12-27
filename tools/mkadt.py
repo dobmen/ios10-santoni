@@ -88,14 +88,24 @@ def build(seed=None, qemu=False, native=True):
         ("crypto-hash-method", cstr("sha2-384")),
         # Santoni 720x1280 @2x (close to iPhone 6s 750x1334 @2x)
         ("display-scale", u32(2)),
-        # Synthetic ECID + Apple A9 (S8000, chip-id 0x8000) expected by iPhone 6s iOS 10.3.3
+        # Synthetic ECID + Apple A9 (S8000, chip-id 0x8000, board-id 0x04 N71AP) expected by iPhone 6s iOS 10.3.3
         ("unique-chip-id", struct.pack("<Q", SANTONI_ECID)),
+        ("die-id", struct.pack("<Q", SANTONI_ECID)),
+        ("boot-nonce", struct.pack("<Q", 0x1122334455667788)),
         ("chip-id", u32(0x8000)),
-        # Dev-fused security status tuple (0, 0, 1, 1) so activation/dev checks pass without SEP
+        ("board-id", u32(0x04)),
+        # Dev-fused security status tuple so MobileGestalt ShouldHactivate & mobileactivationd Hactivation succeed without SEP
         ("certificate-production-status", u32(0)),
         ("effective-production-status-ap", u32(0)),
+        ("effective-production-status-sep", u32(0)),
         ("certificate-security-mode", u32(1)),
+        ("effective-security-mode-ap", u32(1)),
         ("effective-security-mode-sep", u32(1)),
+        ("development-cert", u32(1)),
+        ("production-cert", u32(0)),
+        ("secure-boot", u32(0)),
+        ("image4-supported", b""),
+        ("mix-n-match-prevention-status", u32(0)),
         # Synthetic locally-administered MAC addresses so MobileGestalt
         # resolves WMac/BMac/EMac immediately from IODeviceTree:/chosen
         # instead of blocking forever waiting for IONetworkController.
