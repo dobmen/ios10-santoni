@@ -33,7 +33,7 @@ bash shim/build.sh
 echo "== 2. Generating santoni + iPhone 6s (N71AP) ADT =="
 python3 tools/mkadt.py "$OUT/santoni-ios10-n71ap.adt" --native
 
-CMD_EMMC="debug=0x14e serial=3 disable_kprintf_output=0 cs_enforcement_disable=1 rd=emmcroot0 emmcrw=1 rootrw=1 cpus=1 wdt=-1 -v keepsyms=1 santoni"
+CMD_EMMC="debug=0x14e serial=3 disable_kprintf_output=0 cs_enforcement_disable=1 rd=emmcroot0 emmcrw=1 rootrw=1 cpus=4 wdt=-1 -v keepsyms=1 santoni atm_diagnostic_config=0x100"
 CMD_MD0="debug=0x14e serial=3 disable_kprintf_output=0 cs_enforcement_disable=1 rd=md0 cpus=1 wdt=-1 -v keepsyms=1 santoni"
 
 echo "== 3. Packing hardware fastboot boot images =="

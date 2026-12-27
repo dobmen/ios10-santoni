@@ -1,0 +1,206 @@
+diff --git a/bsd/kern/santoni_amfi.c b/bsd/kern/santoni_amfi.c
+index afaa33a..d71bd4b 100644
+--- a/bsd/kern/santoni_amfi.c
++++ b/bsd/kern/santoni_amfi.c
+@@ -132,37 +132,16 @@ santoni_sandbox_syscall(struct proc *p, int call, user_addr_t arg)
+ 	}
+ }
+ 
+-#define SANTONI_PRIV_LOG_MAX 32
+-static struct {
+-	int  priv;
+-	char name[20];
+-} santoni_priv_logged[SANTONI_PRIV_LOG_MAX];
+-static int santoni_priv_logged_count;
+-
+ static int
+-santoni_sandbox_priv_grant(kauth_cred_t cred __unused, int priv)
++santoni_sandbox_priv_grant(kauth_cred_t cred __unused, int priv __unused)
+ {
+-	if (priv == PRIV_WORK_INTERVAL) {
+-		return 0;
+-	}
+-	if (priv == PRIV_GLOBAL_PROC_INFO) {
+-		return EPERM;
+-	}
+-	char name[20];
+-	proc_selfname(name, sizeof(name));
+-	for (int i = 0; i < santoni_priv_logged_count; i++) {
+-		if (santoni_priv_logged[i].priv == priv &&
+-		    strncmp(santoni_priv_logged[i].name, name, sizeof(name)) == 0) {
+-			return EPERM;
+-		}
+-	}
+-	if (santoni_priv_logged_count < SANTONI_PRIV_LOG_MAX) {
+-		santoni_priv_logged[santoni_priv_logged_count].priv = priv;
+-		strlcpy(santoni_priv_logged[santoni_priv_logged_count].name, name, sizeof(name));
+-		santoni_priv_logged_count++;
+-		printf("SANTONI Sandbox: %s priv %d denied\n", name, priv);
+-	}
+-	return EPERM;
++	/*
++	 * Permissive bring-up Sandbox policy: grant platform/daemon privileges
++	 * (PRIV_WORK_INTERVAL, PRIV_PROC_CPUMON_OVERRIDE, PRIV_GLOBAL_PROC_INFO,
++	 * PRIV_NET_PRIVILEGED_*, PRIV_VFS_OPEN_BY_ID, etc.) that Apple's
++	 * Sandbox.kext normally authorizes via binary entitlements.
++	 */
++	return 0;
+ }
+ 
+ static struct mac_policy_ops santoni_amfi_mac_ops = {
+diff --git a/iokit/Kernel/SantoniCPU.cpp b/iokit/Kernel/SantoniCPU.cpp
+index ab3e4e6..6f20ae2 100644
+--- a/iokit/Kernel/SantoniCPU.cpp
++++ b/iokit/Kernel/SantoniCPU.cpp
+@@ -16,9 +16,18 @@ extern "C" {
+ #include <kern/thread.h>
+ #include <mach/mach_time.h>
+ 
++#include <arm/caches_internal.h>
++
+ extern kern_return_t processor_start(processor_t processor);
+ extern void santoni_secondary_entry(void);
+ extern boolean_t santoni_cpu_signal_is_enabled(unsigned int cpu);
++
++struct santoni_cpu_reset_trace {
++	volatile uint64_t stage;
++	volatile uint64_t mpidr;
++	uint64_t padding[6];
++} __attribute__((aligned(64)));
++extern struct santoni_cpu_reset_trace santoni_secondary_trace[8];
+ }
+ 
+ #include <IOKit/IOCPU.h>
+@@ -175,7 +184,14 @@ SantoniCPU::startAll(void *arg __unused, wait_result_t result __unused)
+ 		while (__atomic_load_n(&cpu->initialized, __ATOMIC_ACQUIRE) == 0 ||
+ 		    !santoni_cpu_signal_is_enabled(i)) {
+ 			if (mach_absolute_time() > deadline) {
+-				IOLog("SANTONI CPU: cpu=%u mpidr=0x%x startup timeout\n", i, cpu->physId);
++				struct santoni_cpu_reset_trace *trace = &santoni_secondary_trace[i];
++				__asm__ volatile("dc civac, %0; dsb sy" :: "r"(trace) : "memory");
++				IOLog("SANTONI CPU: cpu=%u mpidr=0x%x timeout init=%u sgi=%u stage=0x%llx tr_mpidr=0x%llx\n",
++				    i, cpu->physId,
++				    __atomic_load_n(&cpu->initialized, __ATOMIC_ACQUIRE),
++				    santoni_cpu_signal_is_enabled(i) ? 1u : 0u,
++				    (unsigned long long)trace->stage,
++				    (unsigned long long)trace->mpidr);
+ 				if (i == (unsigned int)ml_get_boot_cpu_number()) {
+ 					panic("SANTONI CPU: boot CPU SGI1 self-test timed out");
+ 				}
+@@ -239,11 +255,18 @@ SantoniCPU::signalCPU(IOCPU *target)
+ kern_return_t
+ SantoniCPU::startCPU(vm_offset_t start_paddr __unused, vm_offset_t arg_paddr __unused)
+ {
++	unsigned int cpu_num = (unsigned int)getCPUNumber();
++	if (cpu_num < SANTONI_MAX_CPUS) {
++		struct santoni_cpu_reset_trace *trace = &santoni_secondary_trace[cpu_num];
++		trace->stage = 0;
++		trace->mpidr = 0;
++		CleanPoC_DcacheRegion_Force((vm_offset_t)trace, sizeof(*trace));
++	}
+ 	vm_offset_t entry = ml_static_vtop((vm_offset_t)&santoni_secondary_entry);
+ 	IOLog("SANTONI CPU: PSCI CPU_ON cpu=%u target=0x%x entry=0x%llx\n",
+-	    (unsigned int)getCPUNumber(), physId, (unsigned long long)entry);
++	    cpu_num, physId, (unsigned long long)entry);
+ 	__asm__ volatile("dsb sy" ::: "memory");
+-	int32_t rc = santoni_psci_cpu_on(physId, entry, getCPUNumber());
++	int32_t rc = santoni_psci_cpu_on(physId, entry, cpu_num);
+ 	IOLog("SANTONI CPU: PSCI CPU_ON cpu=%u rc=%d\n", (unsigned int)getCPUNumber(), rc);
+ 	return (rc == 0) ? KERN_SUCCESS : KERN_FAILURE;
+ }
+diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
+index 111c5f8..c9d34d6 100644
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -594,8 +594,18 @@ cpu_start(int cpu)
+ 		flush_dcache((vm_offset_t)&CpuDataEntries[cpu], sizeof(cpu_data_entry_t), FALSE);
+ 		flush_dcache((vm_offset_t)cpu_data_ptr, sizeof(cpu_data_t), FALSE);
+ #if defined(ARM64_BOARD_CONFIG_SANTONI)
+-		flush_dcache((vm_offset_t)&ResetHandlerData, sizeof(ResetHandlerData), FALSE);
+-		flush_dcache((vm_offset_t)BootArgs, sizeof(*BootArgs), FALSE);
++		/*
++		 * On arm64, flush_dcache() is a no-op (dsb sy only). Secondary Cortex-A53
++		 * cores wake from PSCI CPU_ON with MMU and D-cache OFF, so every structure
++		 * read before SCTLR_EL1.M/C enable MUST be cleaned to PoC via dc civac.
++		 */
++		CleanPoC_DcacheRegion_Force((vm_offset_t)&CpuDataEntries[cpu], sizeof(cpu_data_entry_t));
++		CleanPoC_DcacheRegion_Force((vm_offset_t)cpu_data_ptr, sizeof(cpu_data_t));
++		CleanPoC_DcacheRegion_Force((vm_offset_t)&ResetHandlerData, sizeof(ResetHandlerData));
++		CleanPoC_DcacheRegion_Force((vm_offset_t)BootArgs, sizeof(*BootArgs));
++		CleanPoC_DcacheRegion_Force((vm_offset_t)&sysreg_restore, sizeof(sysreg_restore));
++		CleanPoC_DcacheRegion_Force((vm_offset_t)&cpu_ttep, sizeof(cpu_ttep));
++		CleanPoC_DcacheRegion_Force((vm_offset_t)phystokv(BootArgs->topOfKernelData), ARM_PGBYTES * 4);
+ #endif
+ 		(void) PE_cpu_start(cpu_data_ptr->cpu_id, (vm_offset_t)NULL, (vm_offset_t)NULL);
+ 	}
+diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
+index 707f06a..b3f9eeb 100644
+--- a/osfmk/arm64/start.s
++++ b/osfmk/arm64/start.s
+@@ -280,6 +280,18 @@ LEXT(bootstrap_instructions)
+ LEXT(santoni_secondary_entry)
+ 	msr		DAIFSet, #0xf
+ 	mrs		x1, CurrentEL
++	mov		x17, xzr
++	cmp		x0, #8
++	b.hs	Lsantoni_skip_entry_trace
++	adrp	x17, EXT(santoni_secondary_trace)@page
++	add		x17, x17, EXT(santoni_secondary_trace)@pageoff
++	add		x17, x17, x0, lsl #6
++	orr		x2, x1, #0x100
++	str		x2, [x17]
++	mrs		x2, MPIDR_EL1
++	str		x2, [x17, #8]
++	dsb		sy
++Lsantoni_skip_entry_trace:
+ 	cmp		x1, #0x4
+ 	b.eq	Lsantoni_secondary_el1
+ 	cmp		x1, #0x8
+@@ -299,12 +311,29 @@ LEXT(santoni_secondary_entry)
+ 	msr		ELR_EL2, x1
+ 	mov		x1, #0x3c5					// DAIF masked, AArch64 EL1h
+ 	msr		SPSR_EL2, x1
++	cbz		x17, Lsantoni_skip_eret_trace
++	mov		x2, #0x208
++	str		x2, [x17]
++	dsb		sy
++Lsantoni_skip_eret_trace:
+ 	eret
+ Lsantoni_secondary_bad_el:
+ 	b		.
+ Lsantoni_secondary_el1:
++	cbz		x17, Lsantoni_skip_el1_trace
++	mov		x2, #0x304
++	str		x2, [x17]
++	dsb		sy
++Lsantoni_skip_el1_trace:
+ 	msr		SPSel, #1
+ 	b		EXT(LowResetVectorBase)
++
++	.section __DATA,__data
++	.align 6
++	.globl EXT(santoni_secondary_trace)
++LEXT(santoni_secondary_trace)
++	.space (8 * 64), 0
++	.text
+ #endif /* ARM64_BOARD_CONFIG_SANTONI */
+ 
+ 	.align 2
+@@ -749,7 +778,8 @@ common_start:
+ 	isb		sy
+ 
+ #if defined(SANTONI)
+-	/* Stage 1: write blue marker band to simplefb after MMU enable */
++	/* Stage 1: write blue marker band to simplefb on cold boot (x21 == 0) only */
++	cbnz	x21, 2f
+ 	movz	x0, #0x7400
+ 	movk	x0, #0x9001, lsl #16
+ 	mov		w1, #0xff
+@@ -758,6 +788,7 @@ common_start:
+ 	subs	x2, x2, #1
+ 	b.ne	1b
+ 	dsb		sy
++2:
+ #endif
+ 
+ #if (!CONFIG_KERNEL_INTEGRITY || (CONFIG_KERNEL_INTEGRITY && !defined(KERNEL_INTEGRITY_WT)))

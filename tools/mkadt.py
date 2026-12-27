@@ -96,6 +96,13 @@ def build(seed=None, qemu=False, native=True):
         ("effective-production-status-ap", u32(0)),
         ("certificate-security-mode", u32(1)),
         ("effective-security-mode-sep", u32(1)),
+        # Synthetic locally-administered MAC addresses so MobileGestalt
+        # resolves WMac/BMac/EMac immediately from IODeviceTree:/chosen
+        # instead of blocking forever waiting for IONetworkController.
+        ("mac-address-wifi0", bytes([0x02, 0x53, 0x41, 0x4e, 0x54, 0x01])),
+        ("mac-address-bluetooth0", bytes([0x02, 0x53, 0x41, 0x4e, 0x54, 0x02])),
+        ("mac-address-ethernet0", bytes([0x02, 0x53, 0x41, 0x4e, 0x54, 0x03])),
+        ("software-behavior", b"\x00" * 16),
     ], [
         node("memory-map", [ph()]),
     ])
@@ -150,6 +157,7 @@ def build(seed=None, qemu=False, native=True):
             ph(),
             ("device_type", cstr("wlan")),
             ("compatible", cstr("qcom,wcn3680")),
+            ("local-mac-address", bytes([0x02, 0x53, 0x41, 0x4e, 0x54, 0x01])),
         ]),
         node("disp0", [
             ph(),
@@ -207,6 +215,9 @@ def build(seed=None, qemu=False, native=True):
         ("target-sub-type", cstr("N71AP")),
         ("manufacturer", cstr("Apple Inc.")),
         ("serial-number", cstr("SANTONI1033")),
+        ("mlb-serial-number", cstr("SANTONI1033MLB001")),
+        ("model-number", cstr("MKQJ2")),
+        ("regulatory-model-number", cstr("A1688")),
         ("region-info", cstr("LL/A")),
         ("#address-cells", u32(2)),
         ("#size-cells", u32(2)),
