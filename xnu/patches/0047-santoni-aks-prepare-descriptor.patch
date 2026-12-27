@@ -1,0 +1,23 @@
+diff --git a/iokit/Kernel/SantoniKeyStore.cpp b/iokit/Kernel/SantoniKeyStore.cpp
+index 9bf8d63..4f792de 100644
+--- a/iokit/Kernel/SantoniKeyStore.cpp
++++ b/iokit/Kernel/SantoniKeyStore.cpp
+@@ -85,10 +85,16 @@ static IOReturn
+ santoni_aks_struct_out(IOExternalMethodArguments *args, const void *buf, uint32_t len)
+ {
+ 	if (args->structureOutputDescriptor != NULL) {
+-		if (len > args->structureOutputDescriptor->getLength()) {
++		IOMemoryDescriptor *out = args->structureOutputDescriptor;
++		if (len > out->getLength()) {
+ 			return kIOReturnNoSpace;
+ 		}
+-		args->structureOutputDescriptor->writeBytes(0, buf, len);
++		IOReturn ret = out->prepare();
++		if (ret != kIOReturnSuccess) {
++			return ret;
++		}
++		out->writeBytes(0, buf, len);
++		out->complete();
+ 		args->structureOutputDescriptorSize = len;
+ 		return kIOReturnSuccess;
+ 	}
